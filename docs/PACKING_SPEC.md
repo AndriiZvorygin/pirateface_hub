@@ -11,17 +11,15 @@ This standard fixes those choices:
 - **Layout:** always a multi-file hybrid torrent (v1 + v2), even for one file.
 - **File order:** paths sort by raw UTF-8 bytes, one path component at a time.
 - **Piece size:** computed from total size alone, from 256 KiB to 256 MiB.
-- **Padding:** with two or more files, BEP 47 zero padding makes every file end on a piece edge. The reference builder names pads `.pad/<n>-<length>`; Section 5 covers the bare `.pad/<length>` form also found in live torrents.
+- **Padding:** with two or more files, BEP 47 zero padding makes every file end on a piece edge.
 - **v2 hashes:** each non-empty file gets a BEP 52 merkle root built from 16 KiB blocks.
 - **`info` dictionary:** exactly six keys, hashed once with SHA-1 (v1, `btih`) and once with SHA-256 (v2, `btmh`).
 
-Sections 1 to 5 are the normative rules. Section 6 has test vectors to check an implementation against.
-
-**Conformance target:** the `info` dictionary must be byte-identical to the output of the reference hybrid builder (`seed/hybrid.py` @ `e1c7dcc`), which gives matching v1 and v2 infohashes.
+**Conformance target:** the `info` dictionary must be byte-identical to the output of the reference hybrid builder (`seed/hybrid.py` @ `e1c7dcc`).
 
 ## 1. Bencoding, `info` Keys, and Infohashes
 
-This section fixes how `info` is turned into bytes and hashed. Both infohashes cover those exact bytes, so one extra key or one key out of order gives a different torrent.
+This section fixes how `info` is turned into bytes and hashed. Both infohashes cover those exact bytes, so any change gives a different torrent.
 
 ### Canonical bencoding
 
@@ -54,14 +52,12 @@ Fields outside `info` (`announce`, `announce-list`, `piece layers`, `url-list`) 
 
 ## 2. Root `name` and Multi-File Layout
 
-This section fixes the root name and the torrent shape. Both are inside `info`, so `model` versus `author--model`, or single-file versus multi-file layout, splits the swarm even when the file contents match.
+This section fixes the root name and the torrent shape. Both are inside `info`, so changing either changes both infohashes.
 
 - `info.name` is the folder or repo basename (for `author/model`, `model`, never `author--model`).
 - Hybrid torrents (`meta version: 2`) always use multi-file layout (`files` + `file tree`, never root `length`), even with 1 file.
 
 ## 3. File Selection and Sort Order
-
-This section fixes which files go in and in what order. One extra dotfile, or two files swapped, changes both infohashes.
 
 ### File selection
 
@@ -87,8 +83,6 @@ Example: `a/b` (`[b"a", b"b"]`) sorts before `a.txt` (`[b"a.txt"]`). Whole-strin
 ## 4. Piece Length
 
 This section fixes the piece size as a function of total size alone. Piece size decides where every v1 piece starts and how much padding each file gets, so two tools that pick different sizes never share an infohash.
-
-The function targets at most 2,000 pieces, starting at 256 KiB and doubling up to 64 MiB. Past that, it goes to 128 MiB and then 256 MiB only to stay within 57,000 pieces. At 256 MiB it stops growing.
 
 `total_size` is the sum of real (unpadded) file sizes in bytes (`src/pirateface/seed/hybrid.py`):
 
@@ -122,7 +116,7 @@ def piece_length(total_size):
 
 ## 5. BEP 47 Padding and BEP 52 Merkle Trees
 
-This section fixes how file contents become hashes: v1 hashes one padded stream of all files, and v2 hashes each file on its own. Pad names, pad sizes, and merkle roots all sit inside `info`, so any disagreement here changes both infohashes.
+This section fixes how file contents become hashes: v1 hashes one padded stream of all files, and v2 hashes each file on its own. These values sit inside `info`, so any disagreement changes both infohashes.
 
 Below, `plen` is the piece length from Section 4 and `size` is the real file size in bytes.
 
@@ -181,7 +175,7 @@ Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`Us
 
 ### Offline verification
 
-Here is a demonstration of an offline packer matching the reference builder byte-for-byte. Packing `a/b` = `b"x" * 16385` and `a.txt` = `b"hello"` under root name `golden` produces a 442-byte canonical `info` with the `btih` and `btmh` asserted below.
+Packing `a/b` = `b"x" * 16385` and `a.txt` = `b"hello"` under root name `golden` produces a 442-byte canonical `info` with the `btih` and `btmh` asserted below.
 
 ```python
 import hashlib
