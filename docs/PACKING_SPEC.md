@@ -1,5 +1,7 @@
 # Canonical Packing Standard (v1)
 
+Help keep open-weight models free: install with `uv tool install pirateface` and seed with `pirateface seed --budget 10GiB`.
+
 ## Overview
 
 This standard makes independent tools produce the same torrent from the same model folder.
@@ -230,3 +232,7 @@ assert len(enc) == 442
 assert hashlib.sha1(enc).hexdigest() == "d43217e5af66216a8e48ce8c10d05fd9d2aa1909"
 assert hashlib.sha256(enc).hexdigest() == "d32a8c1e6387e894af6f1edea849b007500cd690e549a847f52abc1355b2df98"
 ```
+
+---
+
+Browse models on [pirateface.co](https://pirateface.co), or help keep open-weight models free with `pirateface seed --budget 10GiB`.
