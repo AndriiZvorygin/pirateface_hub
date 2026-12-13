@@ -106,57 +106,60 @@ Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`Us
 | `DeepNarra/Paham` @ `3e22aa0741b856d64e3276538d9822e8550a5c16` | `Paham` | 9 / 9 bare `.pad/<len>` | `21,118,717` | `262,144` (256 KiB, 88 pcs) | `c7675652631519ca0ef73ae9b76d459ef8edc9a9` / `b6f5d19e7cc1838941b37126347519651e062cc0e8cfa065bd1e6f4b82be6caf` |
 | `unsloth/Qwen4-35B-A3B-GGUF` @ `3ef64303abd0e81681d257437fc35d1ab0d49519` | `Qwen4-35B-A3B-GGUF` | 61 / 61 indexed `.pad/<n>-<len>` | `992,164,357,110` | `67,108,864` (64 MiB, 14,811 pcs) | `235f158a6f230d3447e7b7563e952997c712fccb` / `9c770b7552f2467ec226a9ed9322bb1ef2cd80ca50268a5377634e11ef8bd4b9` |
 
-Verification (Python 3 stdlib):
+### Offline verification
+
+Here is a demonstration of an offline packer matching the reference builder byte-for-byte. Packing `a/b` = `b"x" * 16385` and `a.txt` = `b"hello"` under root name `golden` produces a 442-byte canonical `info` with the `btih` and `btmh` asserted below.
 
 ```python
 import hashlib
-import urllib.request
+
+FILES = [(["a", "b"], b"x" * 16385), (["a.txt"], b"hello")]
+NAME = "golden"
+PLEN = 256 * 1024
+BLOCK = 16384
+ZERO = b"\x00" * 32
 
 
-def bdec(b, i=0):
-    t = b[i : i + 1]
-    if t == b"i":
-        j = b.index(b"e", i)
-        return int(b[i + 1 : j]), j + 1
-    if t == b"l":
-        out, i = [], i + 1
-        while b[i : i + 1] != b"e":
-            v, i = bdec(b, i)
-            out.append(v)
-        return out, i + 1
-    if t == b"d":
-        out, i = {}, i + 1
-        while b[i : i + 1] != b"e":
-            k, i = bdec(b, i)
-            v, i = bdec(b, i)
-            out[k] = v
-        return out, i + 1
-    j = b.index(b":", i)
-    n = int(b[i:j])
-    return b[j + 1 : j + 1 + n], j + 1 + n
+def merkle(leaves, pad):
+    n = 1
+    while n < len(leaves):
+        n *= 2
+    layer = leaves + [pad] * (n - len(leaves))
+    while len(layer) > 1:
+        layer = [hashlib.sha256(layer[i] + layer[i + 1]).digest() for i in range(0, len(layer), 2)]
+    return layer[0]
 
 
-def benc(x):
+def bencode(x):
     if isinstance(x, int):
         return b"i%de" % x
+    if isinstance(x, str):
+        x = x.encode()
     if isinstance(x, bytes):
         return b"%d:%s" % (len(x), x)
     if isinstance(x, list):
-        return b"l" + b"".join(map(benc, x)) + b"e"
-    return b"d" + b"".join(benc(k) + benc(x[k]) for k in sorted(x)) + b"e"
+        return b"l" + b"".join(map(bencode, x)) + b"e"
+    return b"d" + b"".join(bencode(k) + bencode(x[k]) for k in sorted(x)) + b"e"
 
 
-VECTORS = [
-    ("c7675652631519ca0ef73ae9b76d459ef8edc9a9", "b6f5d19e7cc1838941b37126347519651e062cc0e8cfa065bd1e6f4b82be6caf"),
-    ("235f158a6f230d3447e7b7563e952997c712fccb", "9c770b7552f2467ec226a9ed9322bb1ef2cd80ca50268a5377634e11ef8bd4b9"),
-]
-for v1, v2 in VECTORS:
-    url = f"https://api.pirateface.co/api/torrents/{v1}.torrent"
-    req = urllib.request.Request(url, headers={"User-Agent": "pirateface/0.2.50"})
-    raw = urllib.request.urlopen(req, timeout=30).read()
-    tor, end = bdec(raw)
-    assert end == len(raw)
-    info = benc(tor[b"info"])
-    assert hashlib.sha1(info).hexdigest() == v1 and hashlib.sha256(info).hexdigest() == v2
-print("OK")
+stream, files, tree = b"", [], {}
+for idx, (parts, data) in enumerate(FILES, start=1):
+    leaves = [hashlib.sha256(data[i : i + BLOCK]).digest() for i in range(0, len(data), BLOCK)]
+    root = merkle(leaves, ZERO)
+    node = tree
+    for p in parts:
+        node = node.setdefault(p, {})
+    node[""] = {"length": len(data), "pieces root": root}
+    files.append({"length": len(data), "path": parts})
+    pad = -len(data) % PLEN
+    stream += data + b"\x00" * pad
+    if pad:
+        files.append({"attr": "p", "length": pad, "path": [".pad", f"{idx}-{pad}"]})
+
+pieces = b"".join(hashlib.sha1(stream[i : i + PLEN]).digest() for i in range(0, len(stream), PLEN))
+info = {"file tree": tree, "files": files, "meta version": 2, "name": NAME, "piece length": PLEN, "pieces": pieces}
+enc = bencode(info)
+assert len(enc) == 442
+assert hashlib.sha1(enc).hexdigest() == "d43217e5af66216a8e48ce8c10d05fd9d2aa1909"
+assert hashlib.sha256(enc).hexdigest() == "d32a8c1e6387e894af6f1edea849b007500cd690e549a847f52abc1355b2df98"
 ```
