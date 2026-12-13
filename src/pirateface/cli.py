@@ -66,6 +66,49 @@ def _fleet_budget(value):
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+_SMART_SEED_DESCRIPTION = (
+    "Smart Seeding pledges a disk budget. The node downloads the individual model files the network "
+    "needs most -- ranked by scarcity and demand -- into a dedicated folder, and seeds them from there. It "
+    "re-checks the plan about every 45 minutes and evicts only the files the plan names, and only when "
+    "higher-priority files need the space. Files are only ever placed inside the Smart Seeding directory; user "
+    "download folders are never touched. Keeps running to keep seeding; Ctrl-C stops it."
+)
+
+
+def _add_smart_seed_options(fl, budget_required=True):
+    """The --budget/--dir/--max-down/--max-up options: required on pf smart-seed, optional (and activating) on pf seed."""
+    budget_help = "disk space to pledge: a size like 200G or 1.5T (binary units), or a whole number of bytes"
+    if not budget_required:
+        budget_help += " (activates Smart Seeding)"
+    fl.add_argument(
+        "--budget",
+        required=budget_required,
+        default=None,
+        type=_fleet_budget,
+        metavar="SIZE",
+        help=budget_help,
+    )
+    fl.add_argument(
+        "--dir",
+        metavar="PATH",
+        help="the Smart Seeding directory (default: a fleet subdirectory of the CLI's cache directory)",
+    )
+    fl.add_argument(
+        "--max-down",
+        dest="max_down",
+        type=_swarm_rate,
+        metavar="MB/s",
+        help="cap Smart Seeding's download at this many decimal MB/s (default: unlimited)",
+    )
+    fl.add_argument(
+        "--max-up",
+        dest="max_up",
+        type=_swarm_rate,
+        metavar="MB/s",
+        help="cap Smart Seeding's upload at this many decimal MB/s (default: unlimited)",
+    )
+
+
 def _hashing_threads(value):
     """--hashing-threads at parse time, so an unusable value stops every pf seed/submit mode before any work."""
     from pirateface.seed.submit.helpers import MAX_HASHING_THREADS
@@ -156,7 +199,7 @@ def _main():
             "  pf seed --update-per-file    per-file swarms for what you already seed\n"
             "  pf seed --upgrade org/model  v1 only becomes hybrid v1+v2\n"
             "  pf work --once               one queued model, from Hugging Face\n"
-            "  pf smart-seed --budget SIZE  pledge disk space; auto-rotate the most-needed model files\n"
+            "  pf seed --budget SIZE          pledge disk space; auto-rotate the most-needed model files (pf smart-seed)\n"
             "  pf restore PATH              put a .torrent back on a listing\n"
             "  pf index [--sync|--add]      show the cached index, mirror it, or add it to qBittorrent\n"
             "  pf keep publish|resolve      a magnet pointer on the DHT, found by repo id\n"
@@ -224,6 +267,9 @@ def _main():
         description="Seeds the model if Pirate Face lists it. Otherwise builds the torrent, checks it against "
         "Hugging Face, adds it to your torrent client and submits it. Files are only read, never changed or uploaded.\n"
         "\n"
+        "--budget SIZE activates Smart Seeding instead: the swarm downloads and seeds the most-needed model files,\n"
+        "into a dedicated folder (the same command as pf smart-seed --budget SIZE).\n"
+        "\n"
         "A bare infohash is seeded over the DHT only; a magnet also uses its own trackers and web seeds. The Pirate "
         "Face tracker only serves listed models, so it adds no peers and this does not count toward your contribution. "
         "Its FOLDER is the folder that holds the torrent's top folder, as --local-dir is for download, and qBittorrent "
@@ -289,6 +335,8 @@ def _main():
     trackers.add_argument(
         "--update-trackers", action="store_true", help="add your seeding tracker to torrents already seeding"
     )
+    smart_seed = s.add_argument_group("smart seeding", "pledge a disk budget; the swarm downloads and seeds")
+    _add_smart_seed_options(smart_seed, budget_required=False)
     s.add_argument("-y", "--yes", action="store_true", help="skip every prompt; only on the user's explicit OK")
     u = sub.add_parser(
         "submit",
@@ -353,38 +401,10 @@ def _main():
     fl = sub.add_parser(
         "smart-seed",
         help="pledge a disk budget; download and seed the most-needed model files",
-        description="Smart Seeding pledges a disk budget. The node downloads the individual model files the network "
-        "needs most -- ranked by scarcity and demand -- into a dedicated folder, and seeds them from there. It "
-        "re-checks the plan about every 45 minutes and evicts only the files the plan names, and only when "
-        "higher-priority files need the space. Files are only ever placed inside the Smart Seeding directory; user "
-        "download folders are never touched. Keeps running to keep seeding; Ctrl-C stops it.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=_SMART_SEED_DESCRIPTION,
     )
-    fl.add_argument(
-        "--budget",
-        required=True,
-        type=_fleet_budget,
-        metavar="SIZE",
-        help="disk space to pledge: a size like 200G or 1.5T (binary units), or a whole number of bytes",
-    )
-    fl.add_argument(
-        "--dir",
-        metavar="PATH",
-        help="the Smart Seeding directory (default: a fleet subdirectory of the CLI's cache directory)",
-    )
-    fl.add_argument(
-        "--max-down",
-        dest="max_down",
-        type=_swarm_rate,
-        metavar="MB/s",
-        help="cap Smart Seeding's download at this many decimal MB/s (default: unlimited)",
-    )
-    fl.add_argument(
-        "--max-up",
-        dest="max_up",
-        type=_swarm_rate,
-        metavar="MB/s",
-        help="cap Smart Seeding's upload at this many decimal MB/s (default: unlimited)",
-    )
+    _add_smart_seed_options(fl)
     r = sub.add_parser(
         "restore",
         help="put a missing .torrent back on a listing",
@@ -431,6 +451,16 @@ def _main():
 
     keep.register(sub)
     args = p.parse_args()
+
+    if args.cmd == "seed":
+        if args.budget is not None:
+            if args.repo_id or args.folder:
+                sys.exit("error: --budget activates Smart Seeding; do not pass a model repo or folder")
+            args.cmd = "smart-seed"
+        elif args.dir is not None or args.max_down is not None or args.max_up is not None:
+            sys.exit(
+                "error: --dir, --max-down and --max-up require --budget: pf seed --budget SIZE activates Smart Seeding"
+            )
 
     if args.cmd == "index":
         from pirateface.index import mirror
