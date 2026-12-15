@@ -12,11 +12,13 @@ import urllib.parse
 from pirateface._internal.http import NO_REDIRECTS
 from pirateface._internal.http import request_json as _http_request_json
 from pirateface.client.api import transport as api_transport
-from pirateface.client.api.models import SiteAnswer, Status, Unreachable, Unreadable
+from pirateface.client.api.models import LicenseRequired, SiteAnswer, Status, Unreachable, Unreadable
 from pirateface.client.api.transport import (
+    MAX_TORRENT_BYTES,
     TRACKERS,
-    _get,
+    _authorized_get,
     _get_json,
+    _key_headers,
     _site_answer,
     _torrent,
     post,
@@ -25,14 +27,69 @@ from pirateface.client.api.transport import (
 from pirateface.config import API
 
 
+def _terms_url(entry):
+    """A license or terms URL from a site JSON refusal body, if one is present."""
+    sources = (
+        (entry.get("terms"), ("termsUrl", "terms_url", "licenseUrl", "license_url", "url")),
+        (entry, ("termsUrl", "terms_url", "licenseUrl", "license_url")),
+    )
+    for source, keys in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str):
+                value = value.strip()
+                if value.startswith(("https://", "http://")):
+                    return value
+    return None
+
+
+def license_message(status, error, repo, accept_terms=None, terms_url=None, *, api_base=None):
+    """The one actionable sentence for a license refusal: the site's own JSON error text when it had one
+    (a 401 tells the user to set the key, a 403 points to the license terms before rerunning with
+    --accept-terms), and the generic web-URL fallback otherwise. With accept_terms already passed and the
+    listing still gated, the flag is not the missing piece -- it was refused -- so no "rerun with
+    --accept-terms" loop is printed."""
+    base = api_base or API
+    if not isinstance(error, str) or not error.strip():
+        return f"accept the license terms at {base}/{repo}"
+    error = error.strip()
+    if status == 401:
+        return f"{error} Set PIRATEFACE_KEY from {base}/settings and rerun."
+    if accept_terms:
+        return f"{error} --accept-terms {accept_terms} was passed and the listing is still gated."
+    terms_id = re.search(r"accept_terms=([^&\s\"')<>]+)", error)
+    if terms_id:
+        terms_id = terms_id.group(1).rstrip(".,;:)!") or None
+    hint = f"rerun with --accept-terms {terms_id}" if terms_id else "rerun with --accept-terms <terms_id>"
+    url = (
+        terms_url.strip()
+        if isinstance(terms_url, str) and terms_url.strip().startswith(("https://", "http://"))
+        else None
+    )
+    if not url:
+        match = re.search(r"https?://[^\s\"'<>]+", error)
+        if match:
+            url = match.group(0).rstrip(".,;:)!]") or None
+    url = url or f"{base}/{repo}"
+    prefix = error if error.endswith((".", "!", "?")) else f"{error}."
+    return f"{prefix} Read the license terms at {url} and {hint}."
+
+
 @_site_answer
-def lookup(repo_id, quant=None):
+def lookup(repo_id, quant=None, accept_terms=None):
     """Pirate Face's answer about the repo, as a typed SiteAnswer: Status.FOUND carries the entry,
     Status.NOT_LISTED / LICENSE_REQUIRED / UNUSABLE carry no entry.
     Raises Unreachable when the site cannot be reached at all, so an outage is never "not on Pirate Face".
-    quant: one of entry["quants"][i]["quant"], when the revision has a torrent per quant."""
+    quant: one of entry["quants"][i]["quant"], when the revision has a torrent per quant.
+    accept_terms: the terms id to accept with, when the site gates the listing on terms acceptance. The flag
+    is sent on the first request (the site answers a gated listing with HTTP 200, not a 403, so retrying
+    would never see it)."""
     params = {"repo": repo_id, **({"quant": quant} if quant else {})}
-    status, body = _get(f"{API}/api/torrents?" + urllib.parse.urlencode(params), 10)
+    status, body = _authorized_get(
+        "/api/torrents?" + urllib.parse.urlencode(params), 10, headers=_key_headers(), accept_terms=accept_terms
+    )
     if status == 404:
         return SiteAnswer(Status.NOT_LISTED)
     if status >= 400 and status not in (401, 403):
@@ -40,37 +97,70 @@ def lookup(repo_id, quant=None):
     try:
         entry = json.loads(body)
     except ValueError as e:
-        # HTML from a captive portal, proxy or WAF in front of the site is an outage, not an answer: an HTML
-        # 401/403 must not send the user to accept licence terms for the wrong fix.
+        # HTML from a captive portal, proxy or WAF in front of the site is an outage, not an answer.
         raise Unreachable(f"could not read {API}'s answer") from e
     if status in (401, 403):
-        return SiteAnswer(Status.LICENSE_REQUIRED)
-    return SiteAnswer(Status.FOUND, entry) if isinstance(entry, dict) else SiteAnswer(Status.UNUSABLE)
+        # A JSON-answered refusal is the site talking; a body that is not a JSON object is not an answer.
+        if not isinstance(entry, dict):
+            raise Unreachable(f"could not read {API}'s answer")
+        error = entry.get("error")
+        error = error if isinstance(error, str) and error.strip() else None
+        return SiteAnswer(Status.LICENSE_REQUIRED, error=error, license_status=status, terms_url=_terms_url(entry))
+    if not isinstance(entry, dict):
+        return SiteAnswer(Status.UNUSABLE)
+    if entry.get("terms") and not entry.get("magnet") and not entry.get("torrent"):
+        # A terms-gated listing reports as HTTP 200: a terms block and no swarm. When accept_terms was
+        # passed the flag went on the first request; still gated means the acceptance did not take. Either
+        # way the site's own error text is the only truth, and the flag cannot change it.
+        error = entry.get("error")
+        error = error if isinstance(error, str) and error.strip() else None
+        return SiteAnswer(Status.LICENSE_REQUIRED, error=error, license_status=403, terms_url=_terms_url(entry))
+    return SiteAnswer(Status.FOUND, entry)
 
 
-def lookup_soft(repo_id):
+def lookup_soft(repo_id, accept_terms=None):
     """lookup(), with no usable answer (an unreachable site or UNUSABLE) reported as None. The other answers
     pass through, so callers that print their own message can still tell them apart."""
     try:
-        answer = lookup(repo_id)
+        answer = lookup(repo_id, accept_terms=accept_terms)
     except Unreachable:
         return None
     return None if answer.unusable else answer
 
 
 @_site_answer
-def torrent_file(repo_id, quant=None):
-    """The .torrent's bytes if Pirate Face publishes one for the repo (or that quant), else None."""
-    answer = lookup(repo_id, quant)
+def torrent_file(repo_id, quant=None, accept_terms=None):
+    """The .torrent's bytes if Pirate Face publishes one for the repo (or that quant), else None.
+    accept_terms: the terms id to accept with when the site gates the .torrent on terms acceptance.
+    Raises LicenseRequired when the site refuses the answer with 401/403, so the caller can show what to
+    do instead of a bare "no .torrent"."""
+    answer = lookup(repo_id, quant, accept_terms=accept_terms)
+    if answer.license_required:
+        # A refused gate is reported as LicenseRequired, not as "no .torrent".
+        raise LicenseRequired(answer.license_status or 403, answer.error, answer.terms_url)
     path = answer.entry.get("torrent") if answer.found else None
     if not path:
         return None
     try:
-        return _torrent(path)  # "no .torrent" is an answer pf_only() relies on; an outage is never kept
+        status, data = _authorized_get(
+            path, 30, headers=_key_headers(), limit=MAX_TORRENT_BYTES + 1, accept_terms=accept_terms
+        )
     except Unreachable as e:
         if isinstance(getattr(e.__cause__, "reason", None), ssl.SSLError):
             return None  # this request's handshake failed; lookups to the site can still work
         raise
+    if status in (401, 403):
+        # A refused gate the site answered as JSON keeps its own error text; an error page is an outage.
+        try:
+            error_entry = json.loads(data)
+        except ValueError as e:
+            raise Unreachable(f"could not read {API}'s answer") from e
+        if not isinstance(error_entry, dict):
+            raise Unreachable(f"could not read {API}'s answer")
+        error = error_entry.get("error")
+        error = error if isinstance(error, str) and error.strip() else None
+        raise LicenseRequired(status, error, _terms_url(error_entry))
+    return data if status < 400 and len(data) <= MAX_TORRENT_BYTES else None
 
 
 def pf_only(repo_id):
@@ -89,7 +179,10 @@ def listed(repo_id):
     answer = lookup(repo_id)
     if not answer.found:
         return None
-    data = torrent_file(repo_id)
+    try:
+        data = torrent_file(repo_id)
+    except LicenseRequired:
+        return None  # a gated .torrent is the same answer as "no .torrent" for the listing check
     if not data:
         return None
     from pirateface.client import torrent  # torrent imports api

@@ -17,10 +17,17 @@ class Status(enum.Enum):
 @dataclass(frozen=True)
 class SiteAnswer:
     """One lookup's typed result: `status` discriminates, `entry` is the site's entry only when `status` is
-    Status.FOUND. Any other combination is not constructed."""
+    Status.FOUND. Any other combination is not constructed.
+
+    `error` is the site's own JSON error text on a LICENSE_REQUIRED answer, or None when the body was not
+    parseable; `license_status` is the HTTP status of that answer (401 or 403); `terms_url` is any license or
+    terms URL carried by that JSON body."""
 
     status: Status
     entry: dict | None = None
+    error: str | None = None
+    license_status: int | None = None
+    terms_url: str | None = None
 
     @property
     def found(self):
@@ -47,3 +54,15 @@ class Unreadable(Exception):
     """The site answered, and the answer could not be read. Not an outage: it is never kept as an answer
     and never marks the client down. Distinct from Unreachable on purpose, because _site_answer treats
     every Unreachable as a dead site."""
+
+
+class LicenseRequired(Exception):
+    """The site refused because the license terms are not accepted yet: a 401 (no/invalid key) or a 403
+    (not accepted with ?accept_terms=). Carries the status, the site's JSON error text when it had one,
+    and any license/terms URL from that JSON body."""
+
+    def __init__(self, status, error, terms_url=None):
+        super().__init__(error or f"the site refused the request (HTTP {status})")
+        self.status = status
+        self.error = error
+        self.terms_url = terms_url

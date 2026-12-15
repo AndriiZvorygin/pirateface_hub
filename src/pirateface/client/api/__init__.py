@@ -3,6 +3,7 @@
 from pirateface.client.api.endpoints import (
     download,
     file_root,
+    license_message,
     licenses,
     listed,
     lookup,
@@ -19,7 +20,7 @@ from pirateface.client.api.endpoints import (
     trackers,
     upgrade,
 )
-from pirateface.client.api.models import SiteAnswer, Status, Unreachable, Unreadable
+from pirateface.client.api.models import LicenseRequired, SiteAnswer, Status, Unreachable, Unreadable
 from pirateface.client.api.transport import (
     API,
     MAX_TORRENT_BYTES,
@@ -38,12 +39,14 @@ __all__ = [
     "TRACKERS",
     "UNREACHABLE_FOR",
     "VERSION",
+    "LicenseRequired",
     "SiteAnswer",
     "Status",
     "Unreachable",
     "Unreadable",
     "download",
     "file_root",
+    "license_message",
     "licenses",
     "listed",
     "lookup",
