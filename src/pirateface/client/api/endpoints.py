@@ -259,10 +259,11 @@ def rows_by_sha256(digests):
     return rows
 
 
-def download(path):
+def download(path, key=None):
     """A .torrent on the site (path as the API gives it), or None."""
+    headers = {"Authorization": f"Bearer {key}"} if key else _key_headers()
     with contextlib.suppress(Exception):
-        return _torrent(path)
+        return _torrent(path, headers=headers)
     return None
 
 
@@ -306,7 +307,8 @@ def upgrade(key, body):
 
 
 def torrent_status(infohash, timeout=15):
-    """Pirate Face's record of a torrent by v1 infohash ({infohash, repo, status, supersededBy}), or None."""
+    """Pirate Face's record of a torrent by v1 infohash ({infohash, repo, status, supersededBy, revision,
+    v11Infohash, servedSpec}), or None."""
     return _get_json(f"/api/torrents/{infohash}", timeout)
 
 
