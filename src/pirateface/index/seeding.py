@@ -15,6 +15,8 @@ def add_newest(mine):
         data = api.torrent_file(INDEX_REPO)
     except api.Unreachable:  # the site is down: nothing to add this time
         data = None
+    except api.LicenseRequired:  # a gate, not an outage: nothing to add this time
+        data = None
     if not data:
         print(f"    Magnet index: could not get the newest build from {API}; trying again next run.")
         return
@@ -28,6 +30,6 @@ def add_newest(mine):
             print(f"    {client.name}: already seeds the newest magnet index build.")
             continue
         client.add(data, folders[0])
-        if isinstance(client, clients.QBittorrent) and v2:
+        if isinstance(client, clients.V2_CLIENTS) and v2:
             client.force_start(v2)  # a full queue would leave it waiting and never fetch the new shards
         print(f"    {client.name}: added the newest magnet index build in {folders[0]}. It finds the shards you have.")

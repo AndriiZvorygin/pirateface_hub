@@ -1,16 +1,36 @@
 import os
 import sys
 import threading
+from pathlib import Path
 
 from tqdm.auto import tqdm
 
-from pirateface.config import flag
+from pirateface.config import CACHE_DIR, flag
 
 QUIET = flag("PF_QUIET")
 
 _lock = threading.Lock()
 _announced = set()
 _download_counts = {"swarm": 0, "hf": 0}
+
+
+STAR_HINT_MESSAGE = "Found this useful? A star helps others find it: https://github.com/pirateface/pirateface_cli"
+
+
+def star_hint():
+    """The star hint, once per machine, after a successful download or seed. PF_NO_STAR_HINT=1 and PF_QUIET suppress
+    it; if the marker cannot be written nothing is printed, so the hint never repeats."""
+    if QUIET or flag("PF_NO_STAR_HINT"):
+        return
+    marker = Path(CACHE_DIR) / "star-hint.shown"
+    try:
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        return
+    print(STAR_HINT_MESSAGE, file=sys.stderr)
 
 
 def ansi(stream=sys.stdout):
@@ -70,7 +90,12 @@ def layer_block(rows, nxt=None):
         aligned(rows)
 
 
-def mb(n):
+def gb(n):
+    """A byte count as a decimal-GB string with two decimals (the work/seeding progress unit)."""
+    return f"{n / 1e9:.2f} GB"
+
+
+def _mb(n):
     if n >= 1e9:
         return f"{n / 1e9:.1f} GB"
     return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{n / 1e3:.1f} kB"
@@ -89,7 +114,7 @@ def banner(repo_id, files, size, where="Pirate Face"):
     """`where` is where the file list came from: the site, or the cached index while it is down."""
     if not once(repo_id):
         return
-    note("swarm", f"{repo_id}  {files} files, {mb(size)}" + ("" if where == "Pirate Face" else f"  · {where}"))
+    note("swarm", f"{repo_id}  {files} files, {_mb(size)}" + ("" if where == "Pirate Face" else f"  · {where}"))
 
 
 def not_on_pirateface(repo_id, rescue_requested=False):
@@ -99,6 +124,7 @@ def not_on_pirateface(repo_id, rescue_requested=False):
     if rescue_requested:
         line += "  · requested a rescue (turn off: PF_NO_RESCUE=1)"
     note("hf", line)
+    note("next", f"pf seed {repo_id}  packages and submits it, seeding you and the swarm")
 
 
 def repo_progress(repo_id):
@@ -126,6 +152,16 @@ def work_progress(size):
     )
 
 
+def work_reuse(progress, size):
+    """Count saved bytes as progress without treating them as downloaded bytes."""
+    if progress.disable or not size:
+        return
+    progress.n += size
+    progress.initial += size
+    progress.last_print_n += size
+    progress.refresh()
+
+
 def set_status(bar, text):
     # Not tqdm's postfix: it always prepends ", ".
     bar.bar_format = "{desc}  {bar:20}  " + text.replace("{", "{{").replace("}", "}}")
@@ -145,7 +181,7 @@ def sources_label(webseed, peers):
 def from_swarm(filename, size, checked_by="Hugging Face"):
     with _lock:
         _download_counts["swarm"] += 1
-    note("file", f"{filename}  {mb(size)}  fingerprint matches {checked_by}")
+    note("file", f"{filename}  {_mb(size)}  fingerprint matches {checked_by}")
 
 
 def from_index(filename, size, build, checked_by="Hugging Face"):
@@ -153,9 +189,9 @@ def from_index(filename, size, build, checked_by="Hugging Face"):
     with _lock:
         _download_counts["swarm"] += 1
     if checked_by == "Hugging Face":
-        note("file", f"{filename}  {mb(size)}  from the index (build {build}), fingerprint matches Hugging Face")
+        note("file", f"{filename}  {_mb(size)}  from the index (build {build}), fingerprint matches Hugging Face")
     else:
-        note("file", f"{filename}  {mb(size)}  from the index (build {build}), checked against {checked_by}")
+        note("file", f"{filename}  {_mb(size)}  from the index (build {build}), checked against {checked_by}")
 
 
 def from_hf(filename, reason=None):

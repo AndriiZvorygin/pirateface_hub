@@ -12,6 +12,7 @@ import libtorrent as lt
 
 # Names Windows can't store: reserved device names (with any extension), <>:"\|?* and control
 # characters, and a trailing dot or space.
+# Win32 also reserves ISO-8859-1 superscripts COM¹–³ / LPT¹–³  # noqa: RUF003
 WINDOWS_RESERVED = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])(\..*)?", re.IGNORECASE)
 WINDOWS_INVALID = re.compile(r'[<>:"\\|?*\x00-\x1f]|[. ]$')
 
@@ -29,11 +30,16 @@ def unsafe_path(rel, windows=True):
 
 
 def collisions(paths):
-    """Paths that would land on one file: one name once case is folded, or a file that is also a folder."""
+    """Paths that would land on one file: one name once case is folded, the same path repeated, or a
+    file that is also a folder."""
     files = {}
+    seen = set()
     for p in paths:
         if (first := files.setdefault(p.casefold(), p)) != p:
             yield f"{first} and {p}: one name once case is folded"
+        elif p in seen:
+            yield f"{p}: the same path is listed twice"
+        seen.add(p)
     for p in files.values():
         for folder in PurePosixPath(p).parents:
             if folder == PurePosixPath("."):  # the root: not a folder any listing can name

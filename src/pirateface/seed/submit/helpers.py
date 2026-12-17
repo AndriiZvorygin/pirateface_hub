@@ -1,0 +1,78 @@
+import os
+
+from pirateface import ui
+from pirateface.seed import clients, hybrid, package, user
+from pirateface.seed.user import SeedError
+
+TERMS_VERSION = "2026-09-18.2"
+
+MAX_HASHING_THREADS = 256  # beyond this the pool is all context switches, not hashing
+
+UPGRADE = "uvx -p 3.13 --from pirateface@latest pf ..., or uv tool upgrade pirateface, or uv pip install -U pirateface"
+
+
+def start_seeding(repo, data, save_dir, v1, v2, name, trackers, torrent_path, wait, per_file=False):
+    print("\n==> Start seeding")
+    # Per-file swarms need a BitTorrent v2 client (qBittorrent or spill), which should hold the model too.
+    done = clients.add(data, save_dir, v1, prefer=clients.V2_CLIENTS if per_file else None)
+    if done:
+        print(f"    {done}")
+    elif user.YES:
+        raise user.NeedsYou(repo, torrent_path, save_dir)
+    else:
+        link = package.magnet(v1, v2, name, trackers)
+        print("    Command-click the magnet (Control-click on Linux). Your torrent client opens.")
+        print(f"    Save the files to {save_dir} so it finds them and starts seeding.")
+        print(f"\033]8;;{link}\a{link}\033]8;;\a" if ui.ansi() else link)
+        print(f"    Or open the file: {torrent_path}")
+        if wait:
+            user.ask("    Press Enter once it says Seeding. ")
+    print("    Keep it running. BitTorrent shows your IP address to other peers.")
+
+
+class Answers:
+    """Prompts during a submission. A dry run never asks: it records what a real run would ask for."""
+
+    def __init__(self, dry_run):
+        self.dry_run, self.skipped = dry_run, []
+
+    def ask(self, prompt, what):
+        if self.dry_run:
+            self.skipped.append(what)
+            print(f"    (dry run: a real run asks for the {what} here)")
+            return None
+        return user.ask(prompt)
+
+
+def hashing_threads(flag):
+    """Resolve the hashing thread count: --hashing-threads, else PF_HASHING_THREADS, else 1. Sequential
+    hashing (1) reads a disk in order and stays gentle on HDDs and on rate-limited sources."""
+    if flag is None:
+        raw = os.environ.get("PF_HASHING_THREADS", "").strip()
+        if not raw:
+            return 1
+        try:
+            flag = int(raw)
+        except ValueError:
+            raise SeedError(
+                f"PF_HASHING_THREADS must be a whole number from 1 to {MAX_HASHING_THREADS}, not {raw!r}"
+            ) from None
+    if not 1 <= flag <= MAX_HASHING_THREADS:
+        raise SeedError(f"--hashing-threads (or PF_HASHING_THREADS) must be from 1 to {MAX_HASHING_THREADS}")
+    return flag
+
+
+def build_torrent(src, save_dir, name, trackers, blocks=None, threads=1):
+    """Stage src's files under save_dir/name, hash them and make the torrent. Returns (paths, sha256s, torrent, v1, v2).
+    blocks: a proofs.BlockHashes to keep the block hashes in, or None. threads: as for hybrid.build()."""
+    print(f"==> Selecting files in {src}")
+    paths, skipped = package.stage(src, save_dir / name)
+    for p in skipped:
+        print(f"    skip  {p}")
+    if not paths:
+        raise SeedError("no files left to package")
+    print(f"    {len(paths)} files included, {len(skipped)} skipped")
+    print("==> Hashing and creating the torrent")
+    sums = {}  # SHA-256 of each file, filled by the same read that hashes the pieces
+    data, v1, v2 = hybrid.build(save_dir / name, trackers, sums=sums, blocks=blocks, paths=paths, threads=threads)
+    return paths, sums, data, v1, v2

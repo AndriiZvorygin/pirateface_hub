@@ -5,11 +5,13 @@ import contextvars
 import functools
 import hashlib
 import inspect
-import re
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 from pirateface import config, ui
+from pirateface._internal.regex import DIGEST
 from pirateface.client import api, torrent
 from pirateface.huggingface import transport
 from pirateface.index import mirror
@@ -17,7 +19,7 @@ from pirateface.index import mirror
 FUNC = "_download_to_tmp_and_move"
 # FUNC isn't passed the repo id, so the outer functions record it here.
 OUTER = ("_hf_hub_download_to_cache_dir", "_hf_hub_download_to_local_dir")
-_repo = contextvars.ContextVar("pirateface_repo", default=None)
+_repo = contextvars.ContextVar("pirateface_repo", default=(None, None))
 
 
 def log(msg):
@@ -34,22 +36,30 @@ def install(file_download):
 
     @functools.wraps(original)
     def patched(*args, **kwargs):
-        bound = signature.bind(*args, **kwargs).arguments
-        dest = Path(bound["destination_path"])
-        if dest.exists() and not bound.get("force_download"):
+        try:
+            bound = signature.bind(*args, **kwargs).arguments
+            dest = Path(bound["destination_path"])
+            if dest.exists() and not bound.get("force_download"):
+                return original(*args, **kwargs)
+            name = bound["filename"]
+            etag = bound["etag"]
+        except Exception:
+            # A huggingface_hub update renamed or dropped these arguments: let the original call raise,
+            # never let the hook itself break the download.
             return original(*args, **kwargs)
-        name = bound["filename"]
         if config.flag("PF_HF_FIRST"):
             try:
                 return original(*args, **kwargs)
-            except Exception:
+            except Exception as e:
+                if _auth_failure(e):
+                    raise
                 log(f"{name}: Hugging Face failed; the file is coming from the swarm")
                 with contextlib.suppress(Exception):
-                    if _from_torrent(name, bound["etag"], dest):
+                    if _from_torrent(name, etag, dest):
                         return None
                 raise
         try:
-            if _from_torrent(name, bound["etag"], dest):
+            if _from_torrent(name, etag, dest):
                 return None
         except torrent.Unavailable as e:
             ui.from_hf(name, str(e) or None)
@@ -74,6 +84,22 @@ def _hide_token_nag():
         pass
 
 
+def _auth_failure(error):
+    """True only for an HF 401 on a request that carried a credential: a wrong or expired token, not a
+    "not found" answer (which is what a tokenless 401 is). The swarm is never asked about such a repo."""
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    if status != 401:
+        return False
+    request = getattr(response, "request", None)
+    headers = getattr(request, "headers", None)
+    if not headers:
+        return False
+    return any(str(k).lower() == "authorization" for k in headers)
+
+
 def _remember_repo(outer):
     @functools.wraps(outer)
     def wrapper(*args, **kwargs):
@@ -86,8 +112,13 @@ def _remember_repo(outer):
     return wrapper
 
 
+def _accept_terms():
+    """The terms id the download CLI placed in the environment, or None."""
+    return os.environ.get("PF_ACCEPT_TERMS") or None
+
+
 def _from_torrent(filename, etag, dest):
-    repo_type, repo_id = _repo.get() or (None, None)
+    repo_type, repo_id = _repo.get()
     if repo_id is None or repo_type not in (None, "model"):
         return False
     # Set when Pirate Face answered for Hugging Face: the etag is then the listing's sha256 (or the cached
@@ -95,27 +126,38 @@ def _from_torrent(filename, etag, dest):
     answered = transport.ANSWERED.get((repo_id, filename))
     try:
         pf_only = api.pf_only(repo_id) is not None or answered is not None
-    except api.Unreachable:
-        # The site is down. The cached index may still name this repo's swarm, so try that before
-        # handing the file to Hugging Face.
+    except (api.Unreadable, api.Unreachable) as e:
+        # The site is down, or answered and we could not read it: the cached index may still name this
+        # repo's swarm, so try it before handing the file to Hugging Face.
+        if isinstance(e, api.Unreadable):
+            transport.report_unreadable(repo_id, "trying the cached index")
         return _from_index(repo_id, filename, dest, etag, answered)
-    src = torrent.fetch_file(repo_id, filename, config.PF_ONLY_STALL_TIMEOUT if pf_only else config.STALL_TIMEOUT)
+    src = torrent.fetch_file(
+        repo_id,
+        filename,
+        config.PF_ONLY_STALL_TIMEOUT if pf_only else config.STALL_TIMEOUT,
+        accept_terms=_accept_terms(),
+    )
     if not _place_checked(src, dest, etag):
         raise ValueError("torrent copy didn't match Hugging Face's fingerprint")
     ui.from_swarm(filename, src.stat().st_size, "Pirate Face" if pf_only else "Hugging Face")
     return True
 
 
+def _etag_hex(etag):
+    """An HF etag as the digest it names: no weak-validator prefix, no quotes."""
+    return (etag or "").removeprefix("W/").strip('"')
+
+
 def _from_index(repo_id, filename, dest, etag, answered=None):
     """Fetch the file from the swarm the cached index names, when Pirate Face cannot be reached.
 
-    The check that decides is the Hugging Face fingerprint the download already holds: it is what ties
-    these bytes to a repo and a revision. _place_checked writes the copy beside `dest`, compares that
-    fingerprint, and only replaces `dest` when it matches. Without a fingerprint there is nothing to
-    compare, so such a download is left to Hugging Face.
+    The check is the Hugging Face fingerprint the download already holds: it is what ties these bytes to a
+    repo and a revision. Without one there is nothing to compare, so the file is left to Hugging Face.
 
     `answered`: the cached index's own listing stood in for Hugging Face, so there is no fingerprint, only a
-    cache key. The check is then the torrent's piece hashes, which the index's infohash commits to.
+    cache key. The check is then Hugging Face's fingerprint when Hugging Face answers, and the torrent's own
+    piece hashes (which the index's infohash commits to) when it does not.
     """
     entry = mirror.resolve(repo_id)
     if entry is None:
@@ -125,15 +167,34 @@ def _from_index(repo_id, filename, dest, etag, answered=None):
             else "not in the cached index"
         )
     torrent_checked = answered is not None and answered["files"][filename][1] is None
+    if torrent_checked:
+        # The index has no fingerprint to check against. Ask Hugging Face for the real one when it answers:
+        # the bytes are then held to that, not to nothing. Only when Hugging Face cannot answer is the
+        # torrent's own hashes the check. An answer that lacks the file is an answer: don't fall through
+        # to the torrent's own hashes when Hugging Face is reachable and has nothing to give.
+        try:
+            from pirateface.seed import hub
+
+            files = hub.model(repo_id, entry.commit)[2]
+        except Exception as e:
+            log(
+                f"{filename}: Hugging Face could not answer with a fingerprint ({e}); the torrent's own hashes are the check"
+            )
+        else:
+            pair = files.get(filename)
+            if not (pair and pair[0]):
+                raise torrent.Unavailable(f"Hugging Face answered but has no fingerprint for {filename}")
+            etag = _etag_hex(pair[0]).lower()
+            torrent_checked = False
     # Checked before the download, and on the shape _place_checked can compare -- it compares against
     # hexdigest(), which is lowercase, so normalise here rather than fetching a file that cannot match.
-    etag = (etag or "").removeprefix("W/").strip('"').lower()
-    if not torrent_checked and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", etag):
+    etag = _etag_hex(etag).lower()
+    if not torrent_checked and not DIGEST.fullmatch(etag):
         raise torrent.Unavailable("Hugging Face gave no fingerprint to check the index's copy against")
     try:
         # Hugging Face can take the file if the swarm stalls, unless the index stood in for it.
         stall = config.PF_ONLY_STALL_TIMEOUT if answered else config.STALL_TIMEOUT
-        src = torrent.fetch_file(repo_id, filename, stall, magnet=entry.magnet)
+        src = torrent.fetch_file(repo_id, filename, stall, magnet=entry.magnet, accept_terms=_accept_terms())
     except torrent.NotInTorrent:
         # The repo is in the index but its torrent carries only part of it: say so, before Hugging Face
         # ends up filling the rest.
@@ -148,14 +209,13 @@ def _from_index(repo_id, filename, dest, etag, answered=None):
 
 
 def _place_checked(src, dest, etag, torrent_checked=False):
-    """Copy src to dest, hashing it on the way, and move it into place only if the fingerprint matches:
-    one read of the file instead of one to check and one to copy. HF etags are SHA-256 for LFS files, git blob
-    SHA-1 otherwise. Copy, not hard-link: HF makes its blobs read-only, which would lock libtorrent out of a
-    shared inode.
+    """Copy src to dest, hashing it on the way, and move it into place only if the fingerprint matches
+    (sha256 for LFS files, git blob sha1 otherwise). One read instead of one to check and one to copy;
+    copy, never a hard link: HF blobs are read-only, which would lock libtorrent out of a shared inode.
 
-    torrent_checked: there is no fingerprint (the cached index stood in for Hugging Face), and libtorrent counting
-    a piece only once it matches the torrent's hash is the check, so the bytes are copied as they are."""
-    etag = (etag or "").removeprefix("W/").strip('"')
+    torrent_checked: no fingerprint (the cached index stood in for Hugging Face), so libtorrent counting
+    a piece only once its hash matches is the check; the bytes are copied as they are."""
+    etag = _etag_hex(etag)
     if torrent_checked:
         h = None
     elif len(etag) == 64:
@@ -165,7 +225,8 @@ def _place_checked(src, dest, etag, torrent_checked=False):
     else:
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".pf.incomplete")
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=f"{dest.name}.pf.incomplete.", delete=False) as tf:
+        tmp = Path(tf.name)
     try:
         with src.open("rb") as f, tmp.open("wb") as out:
             while chunk := f.read(1 << 20):
@@ -174,6 +235,7 @@ def _place_checked(src, dest, etag, torrent_checked=False):
                 out.write(chunk)
         if h is not None and h.hexdigest() != etag:
             return False
+        tmp.chmod(0o644)  # the temp file is created owner-only; the cache must be readable by other users
         tmp.replace(dest)
         return True
     finally:

@@ -1,23 +1,25 @@
-"""Private local checkpoints for a lane, so pf work can resume after interruption: the leased job, and the files
-of that job already hashed (file boundaries only: a file cut off part way is read again from its start)."""
+"""Private local lease for a work lane: the saved lease checkpoint, its exclusive lock and the shapes it
+has to be in to be trusted. The file/piece checkpoint machinery (paths, progress, block hashes) lives in
+work/checkpoint.py; importers use that module directly."""
 
 import contextlib
 import json
 import os
-import socket
 
-from pirateface.seed import user
-from pirateface.seed.hybrid import BLOCK
+from pirateface.work.checkpoint import _path, _write, clear_files
 
-STATE_FILE = user.KEY_FILE.parent / "work-lease.json"
+__all__ = [
+    "CheckpointLocked",
+    "clear",
+    "lease_path",
+    "load",
+    "lock",
+    "save",
+]
 
 
 class CheckpointLocked(Exception):
     """Another process currently owns this worker's checkpoint."""
-
-
-def _path(name, kind="lease", suffix=".json"):
-    return STATE_FILE.with_name(f"work-{kind}{'' if name is None else '-' + name}{suffix}")
 
 
 def lease_path(name=None):
@@ -25,18 +27,46 @@ def lease_path(name=None):
     return _path(name)
 
 
-def _write(path, data):
-    """Write JSON to path atomically (temp file + rename), readable by this user only."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(f".{os.getpid()}.tmp")
-    try:
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
-            f.write("\n")
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+def _problem(state):
+    """What is wrong with this saved lease, or None when it is the shape the worker indexes. Every consumer
+    of a loaded lease reads `leaseId`, `job["repoId"]` (as an owner/name pair), `job["revision"]` and
+    `job["files"]` (each entry a dict with a `path`) straight off, so a checkpoint missing or mistyping one
+    used to raise KeyError, TypeError, IndexError or AttributeError out of the worker loop as a traceback.
+    A file's size may be absent or null, because _job_size() reads both as "this lease does not say how big
+    its files are", which is a work error it clears and pauses on, not corruption. Any other size is refused
+    unless it is a whole number of bytes: a string reaches sum() as a TypeError, and a bool or a float is
+    not a byte count even though both sum cleanly."""
+    if not isinstance(state, dict):
+        return f"the body is {type(state).__name__}, not an object"
+    lease = state.get("leaseId")
+    if not isinstance(lease, str) or not lease:
+        return "it has no string leaseId"
+    job = state.get("job")
+    if not isinstance(job, dict):
+        return "job is missing or not an object"
+    for field in ("leaseId", "revision"):
+        if not isinstance(job.get(field), str):
+            return f"job.{field} is missing or not a string"
+    if job.get("leaseId") != lease:
+        return "job.leaseId does not match the saved leaseId"
+    repo = job.get("repoId")
+    if not isinstance(repo, str):
+        return "job.repoId is missing or not a string"
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        return "job.repoId is not an owner/name pair"
+    files = job.get("files")
+    if not isinstance(files, list):
+        return "job.files is missing or not a list"
+    for index, item in enumerate(files):
+        if not isinstance(item, dict):
+            return f"job.files[{index}] is {type(item).__name__}, not an object"
+        if not isinstance(item.get("path"), str):
+            return f"job.files[{index}].path is missing or not a string"
+        size = item.get("size")
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int)):
+            return f"job.files[{index}].size is {type(size).__name__}, not a whole number of bytes"
+    return None
 
 
 def load(name=None):
@@ -47,8 +77,9 @@ def load(name=None):
         state = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as e:
         raise OSError(f"could not read saved work lease at {path}: {e}") from e
-    if not isinstance(state, dict) or not isinstance(state.get("job"), dict) or not state.get("leaseId"):
-        raise OSError(f"saved work lease at {path} is invalid; remove it to start fresh")
+    problem = _problem(state)
+    if problem:
+        raise OSError(f"saved work lease at {path} is invalid ({problem}); remove it to start fresh")
     return state
 
 
@@ -97,68 +128,12 @@ def lock(name=None):
         os.close(fd)
 
 
-def owner_alive(saved):
-    """Whether the checkpoint owner is alive on this host, or None when it cannot be determined."""
-    pid, host = saved.get("pid"), saved.get("host")
-    if not isinstance(pid, int) or isinstance(pid, bool) or host != socket.gethostname():
-        return None
-    # On Windows, os.kill(pid, 0) terminates the process rather than probing it.
-    if os.name == "nt":
-        return None
-    if pid == os.getpid():
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return None
-    return True
-
-
 def save(job, name=None):
-    _write(
-        _path(name),
-        {"leaseId": job["leaseId"], "job": job, "pid": os.getpid(), "host": socket.gethostname()},
-    )
+    _write(_path(name), {"leaseId": job["leaseId"], "job": job})
 
 
-def clear(name=None, files=True):
-    """Delete the saved lease and, unless files is False, the finished files (kept when the same job may come back)."""
+def clear(name=None, files=False):
+    """Delete the saved lease and, when requested, its file-boundary hashes."""
     _path(name).unlink(missing_ok=True)
     if files:
-        _path(name, "files").unlink(missing_ok=True)
-        blocks_path(name).unlink(missing_ok=True)
-
-
-def blocks_path(name=None):
-    """Where the finished files' 16 KiB block hashes are kept for the block proofs, 32 bytes each, in file order."""
-    return _path(name, "files", ".blocks")
-
-
-def _job_key(job, plen, proofs):
-    return [job["repoId"], job["revision"], plen, proofs]
-
-
-def load_files(job, plen, proofs, name=None):
-    """The files an earlier run of this job finished, as saved by save_files(). [] when there are none, or when the
-    checkpoint is unreadable or for another repo, revision, piece length or file list: it is then thrown away."""
-    path = _path(name, "files")
-    try:
-        saved = json.loads(path.read_text())
-        sizes = {f["path"]: f["size"] for f in job["files"]}
-        done = saved["files"]
-        if saved["job"] == _job_key(job, plen, proofs) and all(sizes.get(f["path"]) == f["size"] for f in done):
-            need = 32 * sum(-(-f["size"] // BLOCK) for f in done)
-            if not proofs or blocks_path(name).stat().st_size >= need:
-                return done
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    path.unlink(missing_ok=True)
-    return []
-
-
-def save_files(job, plen, proofs, done, name=None):
-    _write(_path(name, "files"), {"job": _job_key(job, plen, proofs), "files": done})
+        clear_files(name)

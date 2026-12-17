@@ -12,13 +12,12 @@ PF_NO_BLOCK_PROOFS=1 turns the proofs off.
 
 import base64
 import contextlib
-import hashlib
 import os
 import tempfile
 
 from pirateface.client import api
 from pirateface.config import flag
-from pirateface.seed.hybrid import BLOCK, ZERO
+from pirateface.seed.hybrid import ZERO, _merkle_levels, blocks_per_piece
 
 PART_BYTES = 1 << 20  # sibling hashes per upload: the most the site takes in one part
 
@@ -42,7 +41,9 @@ class BlockHashes:
         self._file.close()
 
     def begin(self, path):
-        self._files[path] = self._current = [self._count, 0]
+        if path not in self._files:
+            self._files[path] = [self._count, 0]
+        self._current = self._files[path]
 
     def add(self, digest):
         self._file.write(digest)
@@ -60,23 +61,31 @@ class BlockHashes:
     def flush(self):
         self._file.flush()
 
+    def verify_partial(self, path, roots, plen):
+        """Check saved partial-file block hashes against their stored piece roots."""
+        first, count = self._files[path]
+        per_piece = blocks_per_piece(plen)
+        if count % per_piece or len(roots) != count // per_piece * 32:
+            raise ValueError(f"invalid saved block hashes for {path}")
+        self.flush()
+        for piece in range(count // per_piece):
+            actual = self._levels(first + piece * per_piece, per_piece, per_piece)[-1][0]
+            if actual != roots[piece * 32 : (piece + 1) * 32]:
+                raise ValueError(f"saved block hashes are corrupt for {path}")
+
     def _levels(self, first, count, width):
         """The hash tree over count block hashes from first, padded with zero hashes to width: leaves first."""
         self._file.seek(32 * first)
         data = self._file.read(32 * count)
-        layer = [data[i : i + 32] for i in range(0, len(data), 32)] + [ZERO] * (width - count)
-        levels = [layer]
-        while len(layer) > 1:
-            layer = [hashlib.sha256(layer[i] + layer[i + 1]).digest() for i in range(0, len(layer), 2)]
-            levels.append(layer)
-        return levels
+        layer = [data[i : i + 32] for i in range(0, len(data), 32)]
+        return _merkle_levels(layer, ZERO, width)
 
     def siblings(self, picks, plen):
         """The sibling hashes, leaf to piece hash, of each (path, block) in picks, concatenated. The tree is
         the block's piece for a file longer than one piece, else the whole file (its pieces root). The site
         sends picks in torrent order, so blocks of one piece follow each other and share one tree."""
         self.flush()
-        per_piece, out, tree, levels = plen // BLOCK, bytearray(), None, []
+        per_piece, out, tree, levels = blocks_per_piece(plen), bytearray(), None, []
         for path, block in picks:
             first, count = self._files[path]
             if not 0 <= block < count:
@@ -101,8 +110,12 @@ def sidecar(path=None):
 
 def answer(key, torrent, blocks):
     """Ask the site which blocks to prove for this .torrent (bytes), upload the answer in parts, and return the
-    fields to add to the submission ({"blockProofParts": n}). {} when proofs are off or the upload failed: the
-    submission then goes without them."""
+    fields to add to the submission.
+
+    {} when no proofs are applicable (proofs off, or the site named no blocks): the submission then goes without
+    them, as it always has. {"blockProofParts": n} on success. {"blockProofsError": reason} when the challenge or
+    upload failed, so a broken proof path is visible in the payload and never mistaken for "no proofs available".
+    All three outcomes leave the submission unblocked: proofs are optional."""
     if blocks is None:
         return {}
     try:
@@ -110,6 +123,9 @@ def answer(key, torrent, blocks):
         if status != 200:
             raise ValueError(f"HTTP {status}: {(challenge or {}).get('error', 'no challenge')}")
         picks = [(b["path"], b["block"]) for b in challenge["blocks"]]
+        if not picks:
+            print("    block proofs: the site named no blocks")
+            return {}
         siblings = blocks.siblings(picks, challenge["pieceLength"])
         parts = [siblings[i : i + PART_BYTES] for i in range(0, len(siblings), PART_BYTES)] or [b""]
         for n, part in enumerate(parts):
@@ -118,7 +134,7 @@ def answer(key, torrent, blocks):
             if status != 200:
                 raise ValueError(f"part {n}: HTTP {status}: {(reply or {}).get('error', 'not saved')}")
     except Exception as e:  # proofs are optional on the site: say why and submit without them
-        print(f"    block proofs skipped ({e})")
-        return {}
+        print(f"    block proofs failed ({e}); submitting without them")
+        return {"blockProofsError": str(e)}
     print(f"    block proofs: {len(picks)} blocks")
     return {"blockProofParts": len(parts)}

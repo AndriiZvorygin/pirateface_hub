@@ -1,0 +1,108 @@
+"""libtorrent session lifecycle: creation, alert pump, exit cleanup and handle forgetting.
+
+Split from torrent.py.
+"""
+
+import atexit
+import contextlib
+import shutil
+from pathlib import Path
+
+import libtorrent as lt
+
+from pirateface import config
+from pirateface._internal.http import user_agent as _user_agent
+from pirateface.client import alerts
+from pirateface.client.torrent.state import _handles, _lock
+
+_session = None
+
+
+def _get_session():
+    global _session
+    if _session is None:
+        if config.SWARM_UPLOAD_RATE_ERROR:
+            raise SystemExit(f"error: {config.SWARM_UPLOAD_RATE_ERROR}")
+        debug = config.flag("PF_DEBUG")
+        settings = {
+            "listen_interfaces": config.LISTEN,
+            "user_agent": _user_agent(),
+            "alert_mask": lt.alert.category_t.all_categories
+            if debug
+            else lt.alert.category_t.storage_notification | lt.alert.category_t.dht_notification,
+            # The torrent goes "finished" between files and drops the web seed; reconnect in 2s, not 30s.
+            # Keep close_redundant_connections on: idle web seeds otherwise never request the next file.
+            "urlseed_wait_retry": 2,
+            # The tracker hands out a 60s interval to peers that are moving data; libtorrent's default floor is 300s.
+            "min_announce_interval": 60,
+            # The session destructor waits on UPnP unmapping the router port, which can take 20s+ and outlast Ctrl-C.
+            "enable_upnp": False,
+            # LAN multicast peer discovery is unused (swarms use the site tracker + web seed) and leaks infohashes.
+            "enable_lsd": False,
+            # Bound the session's anonymous heap: multi-gigabyte models use 64 MiB pieces whose in-flight
+            # partial buffers and queued writes otherwise pile up across a long-running Smart Seeding fleet.
+            "cache_size": 1024,  # 16 MiB of 16 KiB blocks
+            "cache_size_volatile": 128,
+            "max_out_request_queue": 250,
+            "max_queued_disk_bytes": 64 * 1024 * 1024,
+            "send_buffer_watermark": 256 * 1024,
+        }
+        # Only when asked for: 0 leaves libtorrent's own unlimited default in place.
+        if config.SWARM_NO_UPLOAD:
+            settings["upload_rate_limit"] = 1  # libtorrent's slowest setting: nothing meaningful leaves
+        elif config.SWARM_UPLOAD_RATE:
+            settings["upload_rate_limit"] = config.SWARM_UPLOAD_RATE
+        if config.SWARM_DOWNLOAD_RATE:
+            settings["download_rate_limit"] = config.SWARM_DOWNLOAD_RATE
+        if config.SWARM_NO_DHT:
+            settings["enable_dht"] = False
+        _session = lt.session(settings)
+        alerts.start_pump(_session, debug)
+    return _session
+
+
+@atexit.register
+def _cleanup():
+    if _session is None:
+        return
+    # Never block interpreter exit behind a fetch thread holding _lock: give up on the snapshot
+    # and let the OS reclaim files.
+    if not _lock.acquire(timeout=1):
+        return
+    try:
+        handles = [h for h in _handles.values() if isinstance(h, lt.torrent_handle)]
+    finally:
+        _lock.release()
+    for h in handles:
+        with contextlib.suppress(Exception):
+            path = Path(h.status().save_path) / h.torrent_file().name()
+            _session.remove_torrent(h)
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+    close()
+
+
+def close():
+    """Stop the alert pump, then drop the session so it is destroyed in the main thread at exit.
+
+    A live session with a blocked daemon pump thread aborts the interpreter in finalization.
+    """
+    global _session
+    if _session is None:
+        return
+    try:
+        alerts.stop_pump()
+    except KeyboardInterrupt:
+        pass  # Ctrl-C landing in the pump join at exit
+    finally:
+        _session = None
+
+
+def _forget(repo_id, handle):
+    """Forget a repo: remove its handle (best effort) and drop its state."""
+    with _lock:
+        with contextlib.suppress(Exception):
+            _get_session().remove_torrent(handle)
+        _handles.pop(repo_id, None)
