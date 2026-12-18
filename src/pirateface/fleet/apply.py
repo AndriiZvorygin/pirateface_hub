@@ -52,6 +52,22 @@ def decide(plan, held, budget_bytes, fleet_dir):
             if (model.infohash, file.path) in held_keys:
                 continue
             need = file.size_bytes
+            # A partial of this very file is not free for another one: its bytes are re-checked by
+            # the fetch (download.py), so it is never evicted here, and only the bytes it does not
+            # yet hold count against the budget. The partial is taken from held, not the eviction
+            # pool: the plan's evict list rarely names a partial, and the credit must apply anyway.
+            # It is credited with the bytes on disk now -- the same live measure occupied_bytes uses
+            # for partials -- so the credit and the occupancy cannot disagree.
+            mine = [
+                entry for entry in held if entry.partial and (entry.infohash, entry.path) == (model.infohash, file.path)
+            ]
+            carried = 0
+            for entry in mine:
+                try:
+                    carried += store.allocated_bytes(store.file_path(fleet_dir, entry))
+                except OSError:
+                    carried += entry.size_bytes
+            need -= min(need, carried)
             # Evict only when the file fits after the evictions: a file too big for the budget is
             # skipped without taking anything held down with it.
             evicting = []
@@ -59,6 +75,8 @@ def decide(plan, held, budget_bytes, fleet_dir):
             for entry in evict_pool:
                 if room + need <= budget_bytes:
                     break
+                if entry in mine:
+                    continue
                 # Complete files at this priority or higher must remain seeded.
                 if not entry.partial and ranks.get(entry.infohash, ranks.get(entry.repo_id, len(ranks))) <= rank:
                     continue
@@ -70,9 +88,9 @@ def decide(plan, held, budget_bytes, fleet_dir):
                     (model.repo_id, file.path, f"needs {need} bytes and only {left} are left in the budget")
                 )
                 continue
-            if evicting:
-                evicted = {id(entry) for entry in evicting}
-                evict_pool = [entry for entry in evict_pool if id(entry) not in evicted]
+            if evicting or mine:
+                spoken_for = {id(entry) for entry in evicting} | {id(entry) for entry in mine}
+                evict_pool = [entry for entry in evict_pool if id(entry) not in spoken_for]
             decision.evictions.extend(evicting)
             occupied = room + need
             fitting.append(file)
