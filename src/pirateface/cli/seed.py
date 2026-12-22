@@ -128,13 +128,15 @@ def run(args):
         return smart_seed.run(args)
     if (
         args.dir is not None
+        or args.build
+        or args.max_size is not None
         or args.max_down is not None
         or args.max_up is not None
         or args.unrecorded is not None
         or args.stats_dir is not None
     ):
         sys.exit(
-            "error: --dir, --max-down, --max-up, --stats-dir and --unrecorded require --budget: "
+            "error: --build, --dir, --max-down, --max-size, --max-up, --stats-dir and --unrecorded require --budget: "
             "pf seed --budget SIZE activates Smart Seeding"
         )
     from pirateface.seed import command

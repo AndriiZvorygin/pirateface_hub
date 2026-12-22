@@ -1,6 +1,7 @@
 import argparse
+import sys
 
-from pirateface.cli.arguments import _fleet_budget, _swarm_rate, _work_name
+from pirateface.cli.arguments import _fleet_budget, _max_size, _swarm_rate, _work_name
 
 _SMART_SEED_DESCRIPTION = (
     "Smart Seeding pledges a disk budget. The node downloads the individual model files the network "
@@ -23,6 +24,19 @@ def _add_smart_seed_options(fl, budget_required=True):
         type=_fleet_budget,
         metavar="SIZE",
         help=budget_help,
+    )
+    fl.add_argument(
+        "--build",
+        action="store_true",
+        help="also build queued models from Hugging Face, submit them under your account and seed them; needs your "
+        "Pirate Face key. They take at most a quarter of --budget and are never removed automatically. A model that "
+        "does not fit is still built and submitted, but not kept",
+    )
+    fl.add_argument(
+        "--max-size",
+        type=_max_size,
+        metavar="GiB",
+        help="with --build: biggest model to build, in GiB; 0 means any size (default: the server's 500 GiB cap)",
     )
     fl.add_argument(
         "--dir",
@@ -74,6 +88,8 @@ def register(sub):
 
 
 def run(args):
+    if args.max_size is not None and not args.build:
+        sys.exit("error: --max-size requires --build")
     from pirateface import fleet
 
     return fleet.run(args)
