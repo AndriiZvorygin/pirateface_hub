@@ -86,6 +86,34 @@ When `pf smart-seed` restarts, libtorrent first checks the completed torrents it
 
 Run `pf <command> --help` for every flag.
 
+### Monitor a worker
+
+```bash
+pf work --name box-1 --log-json   # write JSON events to stdout and human messages to stderr
+pf work --status                  # run in another terminal to see local workers
+pf work --status --name box-1 --json
+```
+
+`--status` reads the local checkpoint directory without an account key or network access. Use `--name` to select one worker. A stopped worker keeps its last snapshot.
+
+`--status --json` prints `{"schema": 1, "lanes": [...]}`. Each item describes one worker. The `active` field tells you whether that run still holds its lock. `--log-json` writes one event per line to stdout, with `"schema": 1` on every event. Human output goes to stderr. Both formats omit account keys, lease IDs and server messages.
+
+Status rows and events share these fields:
+
+| Field | Meaning |
+|---|---|
+| `name`, `repo` | Worker name or `null` for the unnamed worker, and the current repository or `null`. |
+| `phase` | `starting`, `polling` for a job, `resuming` a lease, `verifying` visibility, `hashing`, `submitting`, `idle`, `retrying`, `listed`, `pending` review, `refused`, `unconfirmed` or `failed`. |
+| `updated_at` | Unix time in seconds. Workers report each phase change and update progress about every ten seconds while hashing. |
+| `bytes_done`, `bytes_total` | Bytes processed, including reused hashes, and job size in bytes. Both start at zero. |
+| `retries`, `retry_seconds` | Retry count since the last idle, listed or pending result, and the scheduled wait or `null`. Ordinary failure delays vary by up to 25%. |
+| `error`, `http_status` | `lease_held`, `oversize`, `unreachable`, `work_failed` or `null`. The HTTP status is `null` when unavailable or `0` for a reported connection failure. |
+| `last_result`, `last_repo` | Most recent `listed`, `pending`, `refused` or `unconfirmed` result and its repository. Both start as `null`. |
+
+`refused` means the site rejected the submission. `http_status` gives the response code, for example `422`. `unconfirmed` means the worker could not determine the outcome, as can happen after a lease expires.
+
+With `--once`, errors that normally trigger `retrying` end the run as `failed`. The `error` and `http_status` stay the same and `retry_seconds` is `null`.
+
 ## Seeding what you build
 
 `pf work --seed --budget 500G` keeps the files of each model it builds and seeds them while the next one is built. They go into the Smart Seeding directory (`--dir PATH` to choose it). To seed them again, restart the command, or stop it and run `pf smart-seed` on the same `--dir`.
