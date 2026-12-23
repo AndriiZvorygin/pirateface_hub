@@ -257,7 +257,7 @@ class Output(Case):
         pf = self.start(site, "--budget", "3M")
         self.read_until(pf, "looking up 2 held torrents")  # before the site answers
         site.released.set()
-        shown = self.read_until(pf, "left of the budget", "seeding the 2 files")
+        shown = self.read_until(pf, "left of the budget", "2 files (0.00 GB) from the last run are checked and ready")
         self.assertIn("2 more wanted files do not fit", shown)
         self.assertNotIn("skipped", shown)
 
@@ -292,6 +292,17 @@ class CtrlC(Case):
         pf.send_signal(signal.SIGINT)
         pf.wait(3)
         self.assertNotIn(b"Traceback", pf.stdout.read())
+
+    def test_sigterm_ends_the_wait_for_a_tracker(self):
+        site = LocalSite(self, {"org/one": {"one.bin": noise(MB), "x": b"x"}})
+        pf = self.start(site, tracker=True)
+        self.wait_for(lambda: self.held(site).get("one.bin") and site.announced)
+        pf.send_signal(signal.SIGINT)
+        self.read_until(pf, "press Ctrl-C again")
+        time.sleep(1)
+        self.assertIsNone(pf.poll())
+        pf.terminate()
+        self.assertEqual(pf.wait(3), -signal.SIGTERM)
 
 
 if __name__ == "__main__":

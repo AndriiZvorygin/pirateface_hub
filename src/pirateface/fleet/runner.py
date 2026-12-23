@@ -22,6 +22,7 @@ from pirateface.client.files import Unsafe, _relative, files_in
 from pirateface.client.torrent.session import goodbye
 from pirateface.fleet import account, apply, hash_trees, heartbeat, plan
 from pirateface.fleet.download import WAITS, FetchError, Unusable, _torrent_params, fetch_model
+from pirateface.fleet.live import shown
 from pirateface.fleet.node import node_id
 from pirateface.fleet.plan import PlanFile, PlanModel
 from pirateface.fleet.rates import RateSnapshot
@@ -249,7 +250,10 @@ def _run_locked(args, fleet_dir):
                 _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask", builder and builder.keeper.lane)
         except OSError as e:
             sys.exit(f"error: could not clean up the Smart Seeding directory {fleet_dir}: {e}")
-        _seed(args, fleet_dir, held, client, stats, node, name, builder)
+        # A builder prints its own progress. qBittorrent shows its transfers itself.
+        show = shown(held, stats, redraw=not builder) if isinstance(client, Session) else contextlib.nullcontext()
+        with show:
+            _seed(args, fleet_dir, held, client, stats, node, name, builder)
 
 
 def _seed(args, fleet_dir, held, client, stats, node, name, builder):
@@ -293,7 +297,7 @@ def _count(entries):
 
 
 def _say_seeding(kept, held, handles):
-    """Say once that the kept files are seeded, when the client has checked them all."""
+    """Say once that others can download the kept files, when the client has checked them all."""
     checked = {}
     while waiting := {entry.infohash for entry in kept} & handles.keys() - checked.keys():
         time.sleep(2)
@@ -302,7 +306,8 @@ def _say_seeding(kept, held, handles):
                 checked[infohash] = files
     whole = [entry for entry in kept if entry in held.entries and checked.get(entry.infohash, {}).get(entry.path)]
     if whole:
-        ui.say(f"[pirateface] smart-seed: seeding the {_count(whole)} kept from the last run")
+        ready = f"from the last run {'is' if len(whole) == 1 else 'are'} checked and ready for others to download"
+        ui.say(f"[pirateface] smart-seed: {_count(whole)} {ready}")
 
 
 def _unfinished(held):
