@@ -123,6 +123,18 @@ def run(args):
     if args.budget is not None or args.build:
         if args.repo_id or args.folder:
             sys.exit("error: --budget and --build activate Smart Seeding; do not pass a model repo or folder")
+        modes = {
+            "--hf-cache": args.hf_cache,
+            "--from-cache": args.from_cache,
+            "--comfyui": args.comfyui,
+            "--update-per-file": args.update_per_file,
+            "--upgrade": args.upgrade,
+            "--dual-seed": args.dual_seed,
+            "--update-trackers": args.update_trackers,
+            "--dry-run": args.dry_run,  # a preview must not build and submit
+        }
+        if chosen := " and ".join(flag for flag, given in modes.items() if given):
+            sys.exit(f"error: {chosen} can't be combined with --budget or --build")
         args.cmd = "smart-seed"
         from pirateface.cli import smart_seed
 
