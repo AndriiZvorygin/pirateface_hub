@@ -24,7 +24,55 @@ class Decision:
     skipped: list = field(default_factory=list)  # (repo_id, path or None, reason) files not fetched this cycle
 
 
-def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incomplete=()):
+class Stalls:
+    """Fetch attempts per model that ended without downloading anything. After `after` such passes in a row a model
+    is parked until `seconds` later; decide() passes over parked models, so their missing files reserve no budget
+    while models that do arrive use it. When the park ends the model gets one attempt; another failure parks it
+    again. Pure: the caller supplies the clock and whether a pass's failures count."""
+
+    def __init__(self, after, seconds):
+        self.after = after
+        self.seconds = seconds
+        self._count = {}
+        self._until = {}
+
+    def record(self, infohash, progressed, now):
+        """One finished attempt. Returns the time the model is parked until when this attempt parks it."""
+        if progressed:
+            self._count.pop(infohash, None)
+            self._until.pop(infohash, None)
+            return None
+        count = self._count.get(infohash, 0) + 1
+        self._count[infohash] = count
+        if self.after > 0 and count >= self.after:
+            self._count[infohash] = self.after - 1  # one more failure after the park re-parks it
+            self._until[infohash] = now + self.seconds
+            return self._until[infohash]
+        return None
+
+    def record_pass(self, outcomes, online, now):
+        """The attempts of one pass over the plan, [(infohash, downloaded anything)]. A failure counts only when
+        another model of the same pass downloaded, or `online` (a callable, asked only when that is needed) says
+        the site and Hugging Face answer: when nothing moved and pf is offline, every model would fail alike, and an
+        outage must park nothing. Returns ({infohash: parked until} for the models this pass parks, whether the
+        failures counted)."""
+        counted = any(progressed for _, progressed in outcomes)
+        if not counted and outcomes:
+            counted = bool(online())
+        parked = {}
+        for infohash, progressed in outcomes:
+            if progressed or counted:
+                until = self.record(infohash, progressed, now)
+                if until is not None:
+                    parked[infohash] = until
+        return parked, counted
+
+    def parked(self, now):
+        """{infohash: parked until} for every model still parked at `now`."""
+        return {infohash: until for infohash, until in self._until.items() if until > now}
+
+
+def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incomplete=(), parked=None):
     """The fetch jobs and evictions this plan needs, in plan order (the plan's priority order).
 
         `held` is the manifest's entries with files that are gone already pruned. Bytes occupied by held
@@ -36,8 +84,12 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incompl
     `incomplete`: (infohash, path) of the unfinished downloads known to miss bytes. Only these may go without the plan
     naming them, once they stalled or no longer fit.
     `reserve` bytes stay free for models built here: a download that would use them is dropped from the decision,
-    together with its evictions, so a reserve can never cause an eviction."""
+    together with its evictions, so a reserve can never cause an eviction.
+    `parked` (infohash -> until, from Stalls.parked) names models whose recent fetches downloaded nothing: their
+    missing files are neither fetched nor counted against the budget this cycle. What is held of them is kept or
+    evicted by the same rules as any other file."""
     decision = Decision()
+    parked = parked or {}
     # Partials are on disk but unusable: the plan must still ask the worker to fetch them.
     held_keys = {(entry.infohash, entry.path) for entry in held if not entry.partial}
     occupied = used = store.occupied_bytes(fleet_dir, held)  # used: without the downloads that the reserve drops
@@ -58,6 +110,8 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incompl
         ranks[model.repo_id] = rank
     evict_pool.sort(key=lambda entry: ranks.get(entry.infohash, ranks.get(entry.repo_id, len(ranks))), reverse=True)
     for rank, model in enumerate(plan.models):
+        if model.infohash in parked:
+            continue  # nothing fetched or reserved for it this cycle; runner said so when it parked the model
         fitting = []
         for file in model.files:
             if (model.infohash, file.path) in held_keys:

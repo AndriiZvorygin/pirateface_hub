@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ import libtorrent as lt
 
 from pirateface import config, ui
 from pirateface._internal.key import KEY_FILE, read_key
+from pirateface.client.api import request
 from pirateface.client.files import Unsafe, _relative, files_in
 from pirateface.client.torrent.session import goodbye
 from pirateface.fleet import account, apply, hash_trees, heartbeat, plan
@@ -59,6 +61,9 @@ ASK_SECONDS = 120  # the startup question about unrecorded files; no answer keep
 DOWNLOADS = 4  # models downloaded at once: enough that a slow one leaves others running, at little more memory
 FETCH_STEP_SECONDS = 0.25  # between two looks at the running downloads
 _DONE = object()
+ONLINE_TIMEOUT = 10  # the check that tells a model that does not arrive from pf being offline
+HF = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+_STALLS = apply.Stalls(config.STALL_PARK_AFTER, config.STALL_PARK_SECONDS)  # for the life of the process
 
 
 class Session:
@@ -385,14 +390,15 @@ def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0
     _demote_unverified(fleet_dir, held, client.handles)
     built = built_here(fleet_dir, held.entries)
     incomplete = _incomplete(held, client.handles)
-    decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built, reserve, incomplete)
+    parked = _STALLS.parked(time.time())
+    decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built, reserve, incomplete, parked)
     if stats:
         stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
         _evict(entry, fleet_dir, held, client)
     if stats and decision.jobs:
         stats.phase("fetching")
-    _fetch_all(decision.jobs, held, client, stats)
+    _count_stalls(_fetch_all(decision.jobs, held, client, stats))
     _say_full(budget_bytes, fleet_dir, held, len(decision.skipped), reserve)
     held.save()
 
@@ -643,7 +649,9 @@ def _fetch_all(jobs, held, client, stats=None):
     """Download the jobs' files, client.downloads models at once, started in plan order. Everything runs on this
     thread, one step of each download after the other, so only this thread changes the manifest. A model that is slow
     beside others stops and goes on after them, alone and from what it has: only then is it known whether its peers
-    are slow or the connection was shared."""
+    are slow or the connection was shared. Returns [(model, whether any of its attempts got anywhere)],
+    one for each torrent."""
+    outcomes = {}  # infohash -> (model, whether any of its attempts in this pass got anywhere)
     waiting, running, alone = list(jobs), {}, []  # running: infohash -> (job, its _fetch)
     in_line = set()  # the infohashes of those that wait for another torrent's hashes; they take none of the places
 
@@ -658,7 +666,11 @@ def _fetch_all(jobs, held, client, stats=None):
                 if infohash in in_line and active() >= client.downloads:
                     continue
                 in_line.discard(infohash)
-                state = next(fetch, _DONE)
+                try:
+                    state = next(fetch)
+                except StopIteration as end:
+                    state = _DONE
+                    outcomes[infohash] = job.model, end.value or outcomes.get(infohash, (None, False))[1]
                 if state is _DONE:
                     del running[infohash]
                     held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
@@ -667,6 +679,7 @@ def _fetch_all(jobs, held, client, stats=None):
                 elif state and active() > 1:
                     fetch.close()
                     del running[infohash]
+                    outcomes[infohash] = job.model, True  # slow, not stuck: bytes came
                     alone.append(job)
                     waiting.append(job)
                     repo_id = ui.printable(job.model.repo_id)
@@ -686,14 +699,17 @@ def _fetch_all(jobs, held, client, stats=None):
         held.queued = []
         for _, fetch in running.values():  # an error or Ctrl-C: none may go on downloading unwatched
             fetch.close()
+    return list(outcomes.values())
 
 
 def _fetch(job, held, client, sharing, stats=None):
     """Download one model's missing files, then record them; a generator that yields while it waits. A model whose
     bytes did not arrive keeps whatever files did: libtorrent re-checks them on the next attempt instead of starting
     over. Placed files are recorded complete; files with partial bytes on disk are recorded as partials so the disk
-    budget counts them and they can be evicted like any other held file."""
+    budget counts them and they can be evicted like any other held file. Returns
+    whether the attempt got anywhere: every file placed, or some bytes downloaded."""
     model = job.model
+    before = _downloaded(client, model.infohash)
 
     def started(name, files):
         # Before the first byte: after a stop or a kill, the next start knows these files and finishes them first.
@@ -718,6 +734,8 @@ def _fetch(job, held, client, sharing, stats=None):
         name = getattr(e, "torrent_name", None)
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
+    # Before _release_if_unheld can drop the handle that knows it.
+    progressed = not failed or _downloaded(client, model.infohash) > before
     if failed:  # no longer finished first, so that it neither blocks other downloads nor keeps its space from them
         mine = [entry for entry in held.entries if entry.infohash == model.infohash and entry.full_bytes]
         held.entries = [entry for entry in held.entries if entry not in mine] + [
@@ -727,10 +745,57 @@ def _fetch(job, held, client, sharing, stats=None):
         partials = [(file, size) for file, size in partials if file.path not in unfinished]
     if not name:
         _release_if_unheld(model.infohash, held, client)
-        return
+        return progressed
     _record_fetched(held, model, name, placed, partials)
     if failed:
         _release_if_unheld(model.infohash, held, client)
+    return progressed
+
+
+def _downloaded(client, infohash):
+    """Bytes the client downloaded for one torrent since pf opened it (0 when it is not open). Payload that came in,
+    not space on disk: libtorrent and qBittorrent reserve a file's space before its first byte arrives."""
+    handle = client.handles.get(infohash)
+    if handle is None:
+        return 0
+    try:
+        return int(handle.status().all_time_download)
+    except Exception:  # a handle mid-removal
+        return 0
+
+
+def _online():
+    """Whether the site and Hugging Face both answer. A refusal is an answer, so a model that does not arrive while
+    both answer is stuck, not cut off. A status of 500 or more is none: a CDN sends it for a server that is down."""
+    for url in (f"{config.API}/api/trackers", f"{HF}/"):
+        try:
+            with request(url, ONLINE_TIMEOUT, method="HEAD"):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                return False
+        except Exception:  # no connection, a timeout, a DNS failure: offline
+            return False
+    return True
+
+
+def _count_stalls(outcomes):
+    """Count one pass's fetches toward parking. A failure counts only when another model of the pass downloaded,
+    or pf is online: an outage fails every model alike, and must not park them for hours."""
+    if not outcomes or not _STALLS.after:  # 0: parking is off
+        return
+    parked, counted = _STALLS.record_pass([(m.infohash, ok) for m, ok in outcomes], _online, time.time())
+    for model, _ok in outcomes:
+        if model.infohash in parked:
+            until = time.strftime("%H:%M", time.localtime(parked[model.infohash]))
+            print(
+                f"[pirateface] smart-seed: {ui.printable(model.repo_id)}: {_STALLS.after} fetches in a row "
+                f"downloaded nothing; parked until {until} so other planned models can use its share of the budget"
+            )
+    if not counted:
+        print(
+            "[pirateface] smart-seed: nothing arrived and the site or Hugging Face did not answer: not held against these models"
+        )
 
 
 def _release_if_unheld(infohash, held, client):

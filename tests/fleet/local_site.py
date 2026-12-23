@@ -105,6 +105,9 @@ class LocalSite:
                 site.plans += self.path.endswith("/plan")
                 self.answer(200, json.dumps(plan).encode())
 
+            def do_HEAD(self):
+                self.answer(200, b"")
+
             def do_GET(self):
                 if self.path in site.hang:
                     site.released.wait()
@@ -172,6 +175,7 @@ class LocalSite:
             "USERPROFILE": str(self.root),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "PF_API": self.url,
+            "HF_ENDPOINT": self.url,  # smart-seed asks whether Hugging Face answers when nothing arrived: stay local
             "PF_CACHE": str(self.root / "cache"),
             "PF_LISTEN": "127.0.0.1:0",
             "PF_NO_DHT": "1",
