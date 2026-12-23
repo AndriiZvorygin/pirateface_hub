@@ -82,6 +82,9 @@ class Session:
         if last:
             self.release(entry.infohash)
 
+    def delete(self, path):
+        path.unlink()
+
     def release(self, infohash):
         """Stop seeding a torrent nothing is held of."""
         handle = self.handles.pop(infohash, None)
@@ -406,10 +409,12 @@ def _evict(entry, fleet_dir, held, client):
     the Smart Seeding directory -- and stop seeding the torrent when its last file is gone."""
     last = not any(other.infohash == entry.infohash for other in held.entries if other is not entry)
     with client.dropping(entry, last):
+        # Before the delete: a file that cannot be deleted is not tried again in every cycle, which would stop all
+        # downloads. It still counts against the budget. After dropping began: a client that is away loses no entry.
+        held.entries.remove(entry)
         if on_disk(fleet_dir, entry):
-            file_path(fleet_dir, entry).unlink()
+            client.delete(file_path(fleet_dir, entry))
             print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
-    held.entries.remove(entry)  # only now: a file that could not be deleted still takes its space
 
 
 def _record_fetched(held, model, name, placed, partials):

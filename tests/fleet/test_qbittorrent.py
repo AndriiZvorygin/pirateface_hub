@@ -36,7 +36,7 @@ from pirateface.fleet.plan import Plan, PlanFile, PlanModel
 from pirateface.fleet.qbittorrent import TAG, QBittorrentSession, _with_trackers
 from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.stats import Stats
-from pirateface.fleet.store import HeldFile, Store
+from pirateface.fleet.store import HeldFile, Store, occupied_bytes
 from pirateface.seed import hybrid
 from pirateface.seed.clients import LoginRefused, QBittorrent
 
@@ -113,6 +113,7 @@ class FakeQbt(QBittorrent):
             "tags": tags,
             "force_start": False,
             "downloaded": 0,
+            "amount_left": 1,
             "dlspeed": 0,
             "upspeed": 0,
         }
@@ -124,6 +125,10 @@ class FakeQbt(QBittorrent):
                 "size": fs.file_size(i),
                 "progress": 0.0,
                 "priority": 1,
+                "piece_range": [
+                    fs.file_offset(i) // ti.piece_length(),
+                    (fs.file_offset(i) + fs.file_size(i) - 1) // ti.piece_length(),
+                ],
             }
             for n, i in enumerate(real)
         ]
@@ -172,9 +177,15 @@ class FakeQbt(QBittorrent):
             return self.prefs
         if path == "torrents/info":
             wanted = set(filter(None, a.get("hashes", "").split("|")))
-            return [dict(r) for h, r in self.rows.items() if not wanted or h in wanted]
+            return [
+                {**row, "size": sum(e["size"] for e in self.files[h] if e["priority"])}
+                for h, row in self.rows.items()
+                if not wanted or h in wanted
+            ]
         if path == "torrents/files":
             return [dict(e) for e in self.files.get(a["hash"], [])]
+        if path == "torrents/properties":
+            return {"piece_size": lt.torrent_info(self.torrent_data[a["hash"]]).piece_length()}
         if path == "torrents/export":
             return self.torrent_data[a["hash"]]
         if path == "torrents/add":
@@ -211,7 +222,8 @@ class FakeQbt(QBittorrent):
                 if h in self.rows and a["deleteFiles"] == "true":
                     for entry in self.files[h]:
                         self.disk(h, entry).unlink(missing_ok=True)
-                self.rows.pop(h, None)
+                if row := self.rows.pop(h, None):  # its part file goes too, also when the files are kept
+                    Path(row["save_path"], f".{h}.parts").unlink(missing_ok=True)
         elif path == "torrents/recheck":
             for h in hashes:
                 self.rows[h]["state"] = "stalledUP"
@@ -315,6 +327,46 @@ class Fetch(Base):
         (limits,) = self.qbt.calls("torrents/setShareLimits")
         self.assertEqual(limits["ratioLimit"], "-1")
         self.assertEqual((add["ratioLimit"], add["seedingTimeLimit"], add["shareLimitAction"]), ("-1", "-1", "Default"))
+
+    def test_a_torrent_starts_only_once_the_file_selection_is_in_effect(self):
+        session = self.session()
+        looks = []
+
+        def late(path, a):  # the third look after the last selection is the first to show it
+            if path == "torrents/filePrio":
+                looks.clear()
+            elif path == "torrents/info":
+                looks.append(path)
+            elif path == "torrents/setForceStart":
+                self.assertGreaterEqual(len(looks), 3)
+            answer = FakeQbt.answer(self.qbt, path, a)
+            if path == "torrents/info" and len(looks) < 3:
+                return [{**row, "size": 10**9} for row in answer]
+            return answer
+
+        with mock.patch.object(self.qbt, "answer", side_effect=late):
+            session.fetch(_model(), _model().files[:1])
+        self.assertEqual(len(self.qbt.calls("torrents/setForceStart")), 1)
+
+    def test_a_stopped_torrent_with_every_file_there_starts_although_one_is_deselected(self):
+        session = self.session()
+        model = _model()
+        session.fetch(model, model.files)
+        h = next(iter(self.qbt.rows))
+        self.qbt.rows[h].update(state="stoppedUP", force_start=False, amount_left=0)
+        self.qbt.files[h][0]["priority"] = 0
+        answer = self.qbt.answer
+
+        def every_file(path, a):  # qBittorrent then counts the deselected file in size as well
+            result = answer(path, a)
+            return [{**row, "size": 10**9} for row in result] if path == "torrents/info" else result
+
+        with (
+            mock.patch.object(self.qbt, "answer", side_effect=every_file),
+            mock.patch.object(qbittorrent, "APPLY_SECONDS", 0),
+        ):
+            session.keep_seeding(_store([_held("a.bin"), _held("b.bin")]))
+        self.assertTrue(self.qbt.rows[h]["force_start"])
 
     def test_after_the_add_the_torrent_is_found_by_its_own_hash_not_the_whole_list(self):
         session = self.session()
@@ -527,6 +579,25 @@ class Trackers(Base):
         self.assertEqual([[self.MINE] in self.tiers(add["torrents"]) for add in (first, second)], [False, True])
         self.assertEqual([d["deleteFiles"] for d in self.qbt.calls("torrents/delete")], ["false"])
 
+    def test_a_torrent_added_again_keeps_the_bytes_of_pieces_shared_with_unselected_files(self):
+        self.answer = None
+        qbt = FakeQbt(prefs=self.on)
+        session = self.session(qbt)
+        (self.dir / NAME).mkdir(parents=True)
+        (self.dir / NAME / "a.bin").write_bytes(FILES["a.bin"])
+        held = _store([_held("a.bin")])
+        session.keep_seeding(held)
+        parts = self.dir / f".{next(iter(qbt.rows))}.parts"
+        parts.write_bytes(b"shared")
+        self.answer = self.MINE
+        with mock.patch.object(qbt, "add", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            session.keep_seeding(held)  # pf stops after qBittorrent removed the torrent
+        self.assertEqual(qbt.rows, {})
+        self.assertEqual([p.read_bytes() for p in self.dir.glob(".*.parts*")], [b"shared"])
+        self.session(qbt).keep_seeding(held)
+        self.assertEqual(len(qbt.rows), 1)
+        self.assertEqual({p: p.read_bytes() for p in self.dir.glob(".*.parts*")}, {parts: b"shared"})
+
     def test_without_a_terminal_the_global_announce_setting_is_left_alone(self):
         with mock.patch("sys.stdin.isatty", return_value=False):
             qbt = FakeQbt()
@@ -561,6 +632,17 @@ class KeepSeeding(Base):
         (delete,) = self.qbt.calls("torrents/delete")
         self.assertEqual(delete["deleteFiles"], "false")
 
+    def test_a_torrent_with_only_partial_files_stays_and_downloads_nothing_until_a_fetch(self):
+        session = self.session()
+        h = self.qbt.put(DATA, str(self.dir), tags=TAG, state="forcedDL")
+        self.held_on_disk("a.bin")
+        session.keep_seeding(_store([_held("a.bin", partial=True)]))
+        self.assertIn(h, self.qbt.rows)
+        self.assertEqual([e["priority"] for e in self.qbt.files[h]], [0, 0])
+        self.qbt.rows[h]["state"] = "error"
+        session.keep_seeding(_store([_held("a.bin", partial=True)]))
+        self.assertNotIn(h, self.qbt.rows)  # the next fetch adds it again
+
     def test_a_held_model_whose_check_fails_keeps_its_torrent(self):
         session = self.session()
         h = self.qbt.put(DATA, str(self.dir), tags=TAG, state="forcedUP")
@@ -593,10 +675,12 @@ class KeepSeeding(Base):
         held.entries = self.held_on_disk("a.bin", "b.bin")
         for entry in self.qbt.files[h]:
             entry["progress"] = 1.0 if entry["name"].endswith("b.bin") else 0.5
-        self.qbt.rows[h].update(state="checkingUP", force_start=True)
-        session.keep_seeding(held)
-        runner._demote_unverified(self.fleet, held, session.handles)
-        self.assertFalse(any(e.partial for e in held.entries))  # still checking: not judged yet
+        for state in ("checkingUP", "stoppedDL"):  # still checking, or its check has not begun: not judged yet
+            self.qbt.rows[h].update(state="forcedUP", force_start=True)
+            session.keep_seeding(held)
+            self.qbt.rows[h]["state"] = state
+            runner._demote_unverified(self.fleet, held, session.handles)
+            self.assertFalse(any(e.partial for e in held.entries))
         self.qbt.rows[h]["state"] = "forcedUP"
         runner._demote_unverified(self.fleet, held, session.handles)
         self.assertEqual({e.path: e.partial for e in held.entries}, {"a.bin": True, "b.bin": False})
@@ -623,20 +707,60 @@ class Dropping(Base):
             (self.dir / NAME / "a.bin").unlink()
         priorities = {e["name"].split("/", 1)[1]: (e["priority"], e["progress"]) for e in self.qbt.files[h]}
         self.assertEqual(priorities, {"a.bin": (0, 0.0), "b.bin": (1, 1.0)})
-        self.assertEqual(len(self.qbt.calls("torrents/recheck")), 1)
+        paths = [path for path, _ in self.qbt.log]
+        self.assertEqual(paths.count("torrents/recheck"), 1)
+        # Unwanted before the recheck, qBittorrent 4.5 and 5.1 can download it again.
+        self.assertNotIn("torrents/filePrio", paths[paths.index("torrents/stop") : paths.index("torrents/recheck")])
+        self.assertIn("torrents/filePrio", paths[paths.index("torrents/recheck") :])
 
-    def test_a_file_that_could_not_be_deleted_is_not_forgotten(self):
+    def evicting(self, refusals):
+        """(the session, the store) with a.bin held, whose first deletes are refused."""
         session = self.session()
-        session.fetch(_model(), _model().files)
-        held = _store([_held("a.bin")])
-        with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")), self.assertRaises(OSError):
+        session.fetch(_model(), _model().files[:1])
+        unlink, left = Path.unlink, [refusals]
+
+        def refused(path, **kwargs):
+            if path.name == "a.bin" and left[0]:
+                left[0] -= 1
+                raise PermissionError(f"in use: {path}")
+            unlink(path, **kwargs)
+
+        for patch in (mock.patch.object(Path, "unlink", refused), mock.patch.object(qbittorrent, "DELETE_SECONDS", 1)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return session, _store([_held("a.bin")])
+
+    def test_a_file_that_can_never_be_deleted_is_tried_in_one_cycle_only_and_still_counts(self):
+        session, held = self.evicting(refusals=10**9)
+        with self.assertRaisesRegex(PermissionError, "a.bin"):
             runner._evict(held.entries[0], self.fleet, held, session)
-        self.assertEqual(held.entries, [_held("a.bin")])
-        with mock.patch.object(qbittorrent, "_cannot_delete", return_value=True), self.assertRaises(Unusable):
-            runner._evict(held.entries[0], self.fleet, held, session)
-        self.assertEqual(held.entries, [_held("a.bin")])
+        self.assertEqual(held.entries, [])  # the next plan goes on without it
+        self.assertGreaterEqual(occupied_bytes(self.fleet, []), len(FILES["a.bin"]))
+
+    def test_a_file_open_for_a_moment_is_still_evicted(self):
+        session, held = self.evicting(refusals=3)
         runner._evict(held.entries[0], self.fleet, held, session)
         self.assertEqual((held.entries, (self.dir / NAME / "a.bin").exists()), ([], False))
+
+    def test_a_file_is_not_forgotten_when_qbittorrent_is_away_or_its_folder_is_read_only(self):
+        session, held = self.evicting(refusals=0)
+        away = mock.patch.object(self.qbt, "_open", side_effect=ConnectionRefusedError("restarting"))
+        for problem, error in ((away, OSError), (mock.patch.object(qbittorrent, "_cannot_delete"), Unusable)):
+            with problem, self.assertRaises(error):
+                runner._evict(held.entries[0], self.fleet, held, session)
+            self.assertEqual(held.entries, [_held("a.bin")])
+        runner._evict(held.entries[0], self.fleet, held, session)
+        self.assertEqual((held.entries, (self.dir / NAME / "a.bin").exists()), ([], False))
+
+    def test_a_file_deleted_just_before_pf_was_killed_is_not_wanted_after_the_restart(self):
+        session = self.session()
+        session.fetch(_model(), _model().files)
+        (self.dir / NAME / "a.bin").unlink()
+        self.qbt.log.clear()
+        session.keep_seeding(_store([_held("b.bin")]))
+        paths = [path for path, _ in self.qbt.log]
+        self.assertLess(paths.index("torrents/recheck"), paths.index("torrents/filePrio"))
+        self.assertEqual([e["priority"] for e in self.qbt.files[V2[:40]]], [0, 1])
 
     def test_the_last_file_takes_the_torrent_out_first_keeping_files(self):
         session = self.session()
