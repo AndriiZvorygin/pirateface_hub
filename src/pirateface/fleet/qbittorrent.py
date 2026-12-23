@@ -278,7 +278,7 @@ class QBittorrentSession:
 
     # -- the client calls ------------------------------------------------------------------------------------
 
-    def fetch(self, model, files):
+    def fetch(self, model, files, started=lambda name, files: None):
         """Download the model's selected files into the Smart Seeding directory, as download.fetch_model does
         in pf's own session. Returns (the torrent's folder name, the files placed); raises FetchError carrying
         torrent_name, placed and partials when this cycle cannot get every byte."""
@@ -287,6 +287,7 @@ class QBittorrentSession:
         h, folder = torrent["hash"], self._dir(model.infohash) / name
         by_path = _by_path(self._files(h))
         pairs = _match_plan_files(model, files, by_path.get)
+        started(name, [file for file, _ in pairs])
         wanted = {entry["index"] for _, entry in pairs}
         # Files of this torrent already complete keep their priority; anything else unfinished is not wanted.
         idle = [e["index"] for e in by_path.values() if e["index"] not in wanted and not _whole(e)]
@@ -332,6 +333,9 @@ class QBittorrentSession:
         except (OSError, RuntimeError) as e:
             print(f"[pirateface] smart-seed: could not check what qBittorrent seeds: {e}", file=sys.stderr)
 
+    def wait_checked(self, infohashes):
+        """Nothing to wait for: what qBittorrent has not checked yet stays until the next plan."""
+
     def keep_seeding(self, held):
         """Before each plan: every held file's torrent is in qBittorrent and running (re-added if it was removed,
         rechecked if it lost its files, started if stopped); a Smart Seeding torrent nothing is held of is removed
@@ -363,10 +367,13 @@ class QBittorrentSession:
         """One of pf's torrents without a whole held file: it keeps seeding what it has of partial ones, else it goes.
         One in an error state goes too: the next fetch adds it again, which clears the error."""
         h = torrent["hash"]
-        if torrent.get("state") in BROKEN or not any(_matches(torrent, infohash) for infohash in partial):
+        infohash = next((infohash for infohash in partial if _matches(torrent, infohash)), None)
+        if torrent.get("state") in BROKEN or infohash is None:
             self.qbt.remove(h)
             return
         claimed.add(h)
+        if infohash not in self.handles:
+            self.handles[infohash] = _Handle(self.qbt, torrent)
         self._stop_unfinished(h, self._files(h))
 
     @contextlib.contextmanager

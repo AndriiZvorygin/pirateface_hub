@@ -16,7 +16,7 @@ import libtorrent as lt
 
 SRC = Path(__file__).parents[2] / "src"
 # The public trackers are the one address PF_API does not replace.
-PF = "from pirateface.client import api; api.TRACKERS.clear(); from pirateface import cli; cli.main()"
+PF = "from pirateface.client import api; api.TRACKERS[:] = {}; from pirateface import cli; cli.main()"
 
 
 class LocalSite:
@@ -29,6 +29,13 @@ class LocalSite:
         test.addCleanup(self.server.shutdown)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         self.torrents, self.models = {}, []
+        self.cut = None  # answer a request with this many bytes, then nothing until released is set
+        self.cut_path = ""  # only for files whose path ends so
+        self.plans = 0  # plans sent
+        self.released = threading.Event()
+        test.addCleanup(self.released.set)
+        self.sent = 0  # bytes of model files
+        self.announced = False
         for number, (repo_id, files) in enumerate(models.items()):
             infohash = self._torrent(f"model-{number}", files)
             listing = [
@@ -58,35 +65,49 @@ class LocalSite:
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def answer(self, status, body, **headers):
+            def answer(self, status, body, cut=None, **headers):
                 self.send_response(status)
                 for name, value in {"Content-Length": len(body), **headers}.items():
                     self.send_header(name.replace("_", "-"), value)
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(body[:cut])
 
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
                 plan = {"budget_bytes": 1 << 30, "allocated_bytes": 0, "models": site.models, "evict": []}
+                site.plans += self.path.endswith("/plan")
                 self.answer(200, json.dumps(plan).encode())
 
             def do_GET(self):
                 if self.path in site.torrents:
                     return self.answer(200, site.torrents[self.path])
+                if self.path.startswith("/announce"):
+                    if "event=stopped" in self.path:  # a tracker that does not answer the goodbye
+                        site.released.wait()
+                        self.close_connection = True
+                        return None
+                    site.announced = True
+                    return self.answer(200, b"d8:intervali1800e5:peers0:e")
                 if not self.path.startswith("/web/"):
                     return self.answer(404, b"")
                 data = (site.root / urllib.parse.unquote(self.path[1:])).read_bytes()
                 first, last = self.headers["Range"].removeprefix("bytes=").split("-")
                 body = data[int(first) : int(last) + 1]
-                return self.answer(206, body, Content_Range=f"bytes {first}-{last}/{len(data)}")
+                cut = site.cut if self.path.endswith(site.cut_path) else None
+                site.sent += len(body[:cut])
+                self.answer(206, body, cut, Content_Range=f"bytes {first}-{last}/{len(data)}")
+                if cut is not None:
+                    site.released.wait()
+                    self.close_connection = True
 
             def log_message(self, *args):
                 pass
 
         return Handler
 
-    def pf_seed(self, *options):
-        """pf seed --budget in its own process, stdout and stderr in one pipe."""
+    def pf_seed(self, *options, terminal=None, tracker=False, poll=None, environ=None):
+        """pf seed --budget in its own process, stdout and stderr in one pipe. terminal: a file descriptor to use
+        for all three instead. tracker: announce to this site. poll: seconds between two plans."""
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PF_", "PIRATEFACE_"))}
         env |= {
             "PYTHONPATH": str(SRC),
@@ -99,11 +120,22 @@ class LocalSite:
             "PF_CACHE": str(self.root / "cache"),
             "PF_LISTEN": "127.0.0.1:0",
             "PF_NO_DHT": "1",
-        }
+        } | (environ or {})
+        code = PF.format([f"{self.url}/announce"] if tracker else [])
+        if poll:
+            code = f"from pirateface.fleet import runner; runner.POLL_SECONDS = {poll}; {code}"
         return subprocess.Popen(
-            [sys.executable, "-c", PF, "seed", "--budget", "1G", *options],
+            [
+                sys.executable,
+                "-c",
+                code,
+                "seed",
+                "--budget",
+                "1G",
+                *options,
+            ],
             env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
+            stdin=terminal or subprocess.DEVNULL,
+            stdout=terminal or subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )

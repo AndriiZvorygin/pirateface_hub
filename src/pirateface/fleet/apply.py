@@ -24,7 +24,7 @@ class Decision:
     skipped: list = field(default_factory=list)  # (repo_id, path or None, reason) files not fetched this cycle
 
 
-def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0):
+def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incomplete=()):
     """The fetch jobs and evictions this plan needs, in plan order (the plan's priority order).
 
         `held` is the manifest's entries with files that are gone already pruned. Bytes occupied by held
@@ -33,13 +33,22 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0):
         space is not there. A file too big for the budget is skipped without evicting anything for it. The plan's evict array is
     the set of eligible candidates, not a resolved drop list: only the least-priority candidates needed
     to free the space are dropped, most-wanted held files never. `protected` infohashes are never evicted.
+    `incomplete`: (infohash, path) of the unfinished downloads known to miss bytes. Only these may go without the plan
+    naming them, once they stalled or no longer fit.
     `reserve` bytes stay free for models built here: a download that would use them is dropped from the decision,
     together with its evictions, so a reserve can never cause an eviction."""
     decision = Decision()
     # Partials are on disk but unusable: the plan must still ask the worker to fetch them.
     held_keys = {(entry.infohash, entry.path) for entry in held if not entry.partial}
     occupied = used = store.occupied_bytes(fleet_dir, held)  # used: without the downloads that the reserve drops
-    evict_pool = [entry for entry in store.evictable(held, plan.evict) if entry.infohash not in protected]
+    named = {(entry.infohash, entry.path) for entry in store.evictable(held, plan.evict)}
+    evict_pool = [
+        entry
+        for entry in held
+        if entry.infohash not in protected
+        and (entry.infohash, entry.path) in (incomplete if entry.full_bytes else named)
+        and (entry.stalled or not entry.full_bytes)
+    ]
     # The plan's evict list is a set of candidates, not a drop list: order it least priority first
     # (superseded files the plan no longer lists, then the last-ranked models), so the minimum needed
     # is dropped and the most-wanted held files survive.
@@ -63,13 +72,7 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0):
             mine = [
                 entry for entry in held if entry.partial and (entry.infohash, entry.path) == (model.infohash, file.path)
             ]
-            carried = 0
-            for entry in mine:
-                try:
-                    carried += store.allocated_bytes(store.file_path(fleet_dir, entry))
-                except OSError:
-                    carried += entry.size_bytes
-            need -= min(need, carried)
+            need -= min(need, sum(store.disk_bytes(fleet_dir, entry) for entry in mine))
             # Evict only when the file fits after the evictions: a file too big for the budget is
             # skipped without taking anything held down with it.
             evicting = []
@@ -83,12 +86,26 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0):
                 if not entry.partial and ranks.get(entry.infohash, ranks.get(entry.repo_id, len(ranks))) <= rank:
                     continue
                 evicting.append(entry)
-                room -= entry.size_bytes
+                room -= store.disk_bytes(fleet_dir, entry)
             if room + need > budget_bytes:
                 left = max(budget_bytes - occupied, 0)
                 decision.skipped.append(
                     (model.repo_id, file.path, f"needs {need} bytes and only {left} are left in the budget")
                 )
+                # It cannot be finished: what it has on disk may go for other files, and goes now when over the budget.
+                spare = [
+                    entry
+                    for entry in mine
+                    if entry not in evict_pool
+                    and (entry.infohash, entry.path) in incomplete
+                    and entry.infohash not in protected
+                ]
+                if spare and occupied > budget_bytes:
+                    decision.evictions.extend(spare)
+                    freed = sum(store.disk_bytes(fleet_dir, entry) for entry in spare)
+                    occupied, used = occupied - freed, used - freed
+                else:
+                    evict_pool = spare + evict_pool
                 continue
             if evicting or mine:
                 spoken_for = {id(entry) for entry in evicting} | {id(entry) for entry in mine}
