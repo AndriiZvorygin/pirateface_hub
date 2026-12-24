@@ -16,14 +16,19 @@ the API directly, so reaching that needs a seam of its own.
 
 import contextlib
 import io
+import json
 import os
 import pathlib
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from pirateface._internal.skip import SKIP
 from pirateface.seed import user
-from pirateface.work import checkpoint, runner, state
+from pirateface.work import checkpoint, hf_file, runner, state
+from pirateface.work.errors import WorkError
+from pirateface.work.runner import jobs
 
 HELD = "6ad1f0c4-0c1e-4f8a-9a56-77f9a1c0b7d2"
 OTHER = "0b7c2d31-9f4e-4a1b-8c6d-5e2f1a0b9c8d"
@@ -130,6 +135,42 @@ class Loop(unittest.TestCase):
         self.assertTrue(hashed.exists(), "the lane's hashed files were thrown away with the lease")
         self.assertEqual(script.paths(), ["/api/work/lease", "/api/work/lease"])
 
+    def resume(self, rule, names):
+        """Resume a saved job that lists only x.gguf, in a repo that has names. Returns whether it went on to the build."""
+        job = {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": [{"path": "x.gguf", "size": 1}]}
+        state.save(job, "t")
+        saved = json.loads(self.state_file.read_text())
+        saved.pop("rule")
+        self.state_file.write_text(json.dumps({**saved, **rule}))
+        checkpoint.save_files(job, 1 << 18, False, [], "t")
+        script = Script((200, {"ok": True}), (200, {"released": True}), (204, None))
+        with (
+            patch.object(hf_file, "ensure_public_repo", return_value=names),
+            patch.object(jobs, "_build_and_submit", side_effect=WorkError("stop")) as build,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.suppress(StopLoop),
+        ):
+            runner.run(self.args, post=script, sleep=Sleeps(1), trackers_of=lambda key: [])
+        return build.called
+
+    def test_a_job_saved_with_the_wider_rule_starts_over_only_when_it_lacks_a_file(self):
+        """pf 0.3.6 to 0.3.17 saved the job already filtered, so the saved list cannot show what they dropped."""
+        old, new = {}, {"rule": SKIP.pattern}
+        for rule, names, resumes in (
+            (old, ["x.gguf", "id_ed25519"], False),
+            (old, ["x.gguf", "sub/CERT.PEM"], False),
+            (old, ["x.gguf", "b.p12"], False),
+            (old, ["x.gguf", "id_rsa", ".gitattributes", "cert.pem"], True),
+            (old, ["x.gguf", "not-in-the-lease.bin"], True),
+            (old, [], True),
+            (new, ["x.gguf", "id_ed25519"], True),
+        ):
+            for threads, built in ((1, {}), (4, {}), (1, {"submission": "a" * 40}), (4, {"submission": "a" * 40})):
+                with self.subTest(rule=rule, names=names, threads=threads, built=built):
+                    self.args.hashing_threads = threads
+                    self.assertEqual(self.resume({**rule, **built}, names), resumes)
+
     def test_a_failed_poll_doubles_the_pause_and_a_site_answer_resets_it(self):
         """30, then 60, then the answer to an empty queue resets it so the next failure starts at 30 again."""
         empty = (204, None)
@@ -167,10 +208,43 @@ class Loop(unittest.TestCase):
             runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: [])
         self.assertIn("lease already held", str(raised.exception.code))
 
+    def test_once_reports_the_reason_for_failure_without_scheduling_a_retry(self):
+        self.args.once = True
+        self.args.max_size = 1
+        large = {
+            "leaseId": HELD,
+            "repoId": "org/model",
+            "revision": "a" * 40,
+            "files": [{"path": "x.gguf", "size": 2**30 + 1}],
+        }
+        for reply, error, status in (
+            ((409, {"leaseId": HELD}), "lease_held", 409),
+            ((200, large), "oversize", None),
+            ((503, {}), "unreachable", 503),
+            ((0, None), "unreachable", 0),
+        ):
+            with self.subTest(reply=reply):
+                events = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                    runner.run(
+                        self.args, post=Script(reply), sleep=Sleeps(0), trackers_of=lambda key: [], events=events
+                    )
+                last = json.loads(events.getvalue().splitlines()[-1])
+                self.assertEqual((last["phase"], last["error"], last["http_status"]), ("failed", error, status))
+                self.assertEqual((last["retries"], last["retry_seconds"]), (0, None))
+
     def test_once_exits_clean_when_nothing_is_queued(self):
         self.args.once = True
         script = Script((204, None))
         self.assertEqual(runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: []), 0)
+
+    def test_a_failure_pause_spreads_by_a_quarter_and_stays_a_whole_number(self):
+        """drain.wait counts whole seconds. Two thousand samples of 300 s stay inside +/- 25%."""
+        for _ in range(2000):
+            waited = runner._spread(300)
+            self.assertIsInstance(waited, int)
+            self.assertGreaterEqual(waited, 225)
+            self.assertLessEqual(waited, 375)
 
     def test_the_wait_is_announced_on_stderr(self):
         script = Script((409, {"leaseId": HELD, "error": "lease already held"}), (204, None))

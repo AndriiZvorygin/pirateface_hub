@@ -203,6 +203,26 @@ def listed(repo_id):
     return found | {"trust": "Pirate Face's listing"} if files else None
 
 
+def current_files(repo_id):
+    """(revision, {path: (size, sha256 or None)}, hf_head_revision) the listing names now
+    (GET /api/models/<repo>), or None if the site doesn't say. revision is the commit the torrent was packed
+    from; hf_head_revision is Hugging Face's newer commit, when the site names one. The .torrent may be older:
+    /api/torrents describes the torrent, not this."""
+    answer = _get_json(f"/api/models/{repo_id}", 10)
+    try:
+        row = answer["modelRow"]
+        snapshot = row["snapshot"]
+        files = {f["path"]: (f["size"], f.get("sha256")) for f in snapshot["files"]}
+        revision = row["revision"]
+        head = row.get("hfHeadRevision")
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if not (isinstance(revision, str) and files):
+        return None
+    head = head if isinstance(head, str) and head.strip() else None
+    return (revision, files, head)
+
+
 def file_root(root):
     """One file's own swarm, by BEP 52 pieces root (GET /api/files/<root>): name, infohashV2, siblings
     (the listed uploads holding it) and the path of its .torrent. None if not listed or unreachable."""
@@ -322,3 +342,11 @@ def my_torrents(key):
 def restore(key, data):
     """POST raw .torrent bytes to /api/torrents/restore. Returns (HTTP status, JSON answer)."""
     return post(key, "/api/torrents/restore", data, 60, "application/x-bittorrent")
+
+
+def work_allowance(key, timeout=15):
+    """This account's work allowance (GET /api/work/allowance): canClaim, reason, active and maximum
+    leases, completedToday, resetsAt, cooldown and the rolling-window counts. None if the site did not
+    answer (key rejected or unreachable). The request has no side effects."""
+    answer = _get_json("/api/work/allowance", timeout, key)
+    return answer if isinstance(answer, dict) else None

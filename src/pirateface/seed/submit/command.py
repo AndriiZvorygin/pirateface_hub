@@ -1,6 +1,8 @@
 """pf submit, and the half of pf seed that shares a model Pirate Face doesn't list: package, check, seed, submit."""
 
 import re
+import sys
+import time
 from pathlib import Path
 
 from pirateface._internal.atomic import write_bytes
@@ -49,6 +51,28 @@ __all__ = [
 ]
 
 
+def _submission_trackers(key):
+    if not key:
+        return api.TRACKERS
+    for attempt in range(1, 4):
+        trackers = api.trackers(key)
+        if any(user.SEEDING_TRACKER.fullmatch(url) for url in trackers):
+            return trackers
+        if attempt < 3:
+            print(
+                f"Warning: could not get your Pirate Face account tracker (attempt {attempt}/3). Retrying.",
+                file=sys.stderr,
+            )
+            time.sleep(attempt)
+    print(
+        "Warning: could not get your Pirate Face account tracker after 3 attempts. "
+        "Continuing with public trackers. Seeding may not appear on your profile. "
+        "Run pf seed --update-trackers to add your account tracker when it is available.",
+        file=sys.stderr,
+    )
+    return trackers
+
+
 def submit_new(
     repo,
     src,
@@ -64,9 +88,11 @@ def submit_new(
     command="pf seed",
     per_file=False,
     threads=1,
+    key_files=True,
 ):
     """Package src, check it against Hugging Face (unless direct), confirm the terms, start seeding, then submit.
-    A dry run stops before the torrent client and the POST, and prints what it would send."""
+    A dry run stops before the torrent client and the POST, and prints what it would send. key_files: as for
+    build_torrent()."""
     check_client_version()
     if not direct:
         # Refuse a gated or private repo before any hashing, client add or POST: the whole flow is a
@@ -86,10 +112,10 @@ def submit_new(
     answers = Answers(dry_run)
     # The torrent carries this account's seeding tracker. Trackers are outside the info dict,
     # so the infohash is the same with or without a key.
-    trackers = api.trackers(key) if key else api.TRACKERS
+    trackers = _submission_trackers(key)
 
     with proofs.sidecar() as blocks:
-        paths, sums, data, v1, v2 = build_torrent(src, save_dir, name, trackers, blocks, threads)
+        paths, sums, data, v1, v2 = build_torrent(src, save_dir, name, trackers, blocks, threads, key_files)
         torrent_path = out / f"{name}.torrent"
         write_bytes(torrent_path, data)
 
@@ -159,4 +185,5 @@ def submit(args):
         dry_run=args.dry_run,
         command="pf submit",
         threads=threads,
+        key_files=args.include_key_files,
     )

@@ -1,6 +1,7 @@
 """Everything that talks to pirateface.co."""
 
 from pirateface.client.api.endpoints import (
+    current_files,
     download,
     file_root,
     license_message,
@@ -19,6 +20,7 @@ from pirateface.client.api.endpoints import (
     torrent_status,
     trackers,
     upgrade,
+    work_allowance,
 )
 from pirateface.client.api.models import LicenseRequired, SiteAnswer, Status, Unreachable, Unreadable
 from pirateface.client.api.transport import (
@@ -44,6 +46,7 @@ __all__ = [
     "Status",
     "Unreachable",
     "Unreadable",
+    "current_files",
     "download",
     "file_root",
     "license_message",
@@ -64,4 +67,5 @@ __all__ = [
     "torrent_status",
     "trackers",
     "upgrade",
+    "work_allowance",
 ]

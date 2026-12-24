@@ -18,6 +18,8 @@ _flush_done = {}
 _resume = {}  # infohash -> bencoded resume data captured from the alert pump
 _resume_cv = threading.Condition()
 
+_hash_requests = 0  # sent by the whole session, as of its last statistics
+
 _NOISY = ("PIECE", "HAVE", "REQUEST", "picker", "ALLOWED_FAST", "dht", "portmap", "stats", "block")
 
 # BEP 44 mutable items (pf keep), keyed by (public key, salt). The pump keeps the highest seq a get has seen.
@@ -25,6 +27,8 @@ _dht = threading.Condition()
 _dht_ready = False
 _dht_items = {}  # (public key, salt) -> (seq, item, authoritative)
 _dht_puts = {}  # (public key, salt) -> (seq, nodes stored)
+
+LISTEN_RETRIES = 200  # programs hold ports in blocks of a hundred, and each retry gets the next port or so
 
 _pump_stop = threading.Event()
 _pump_thread = None
@@ -48,18 +52,28 @@ def stop_pump(timeout=3):
 
 def _pump(session, debug):
     """The only reader of libtorrent's alerts."""
+    global _hash_requests
+    retries = 0
     while not _pump_stop.is_set():
         session.wait_for_alert(500)
-        for a in session.pop_alerts():
+        popped = session.pop_alerts()
+        # Windows picks a free TCP port, but another program can have the UDP port of that number to itself. libtorrent
+        # then gives up on the address, and no peer can be reached from it: open what is missing on another port.
+        if retries < LISTEN_RETRIES and any(isinstance(a, lt.listen_failed_alert) for a in popped):
+            retries += 1
+            session.reopen_network_sockets(0)
+        for a in popped:
             if isinstance(a, lt.cache_flushed_alert):
                 with _flush:
-                    key = str(a.handle.info_hashes().v1)
+                    key = _key(a.handle)
                     _flush_done[key] = _flush_done.get(key, 0) + 1
                     _flush.notify_all()
             if isinstance(a, lt.save_resume_data_alert):
                 with _resume_cv:
-                    _resume[str(a.handle.info_hashes().v1)] = lt.bencode(a.resume_data)
+                    _resume[_key(a.handle)] = lt.bencode(a.resume_data)
                     _resume_cv.notify_all()
+            if isinstance(a, lt.session_stats_alert):
+                _hash_requests = a.values["ses.num_outgoing_hash_request"]
             if isinstance(a, (lt.dht_bootstrap_alert, lt.dht_mutable_item_alert, lt.dht_put_alert)):
                 _dht_alert(a)
             if debug:
@@ -68,8 +82,16 @@ def _pump(session, debug):
                     print(f"[lt] {msg[:220]}", file=sys.stderr, flush=True)
 
 
+def _key(handle):
+    """The torrent's own key for the flush and resume waits: the best infohash (v1 for a v1-only
+    torrent, the v2 hash for anything v2). Keying by v1 alone files every v2-only torrent (each
+    per-file swarm is one) under the same all-zeros hash, so one torrent's flush alert or resume
+    data could answer another's wait."""
+    return str(handle.info_hashes().get_best())
+
+
 def flush_to_disk(h, timeout=30):
-    key = str(h.info_hashes().v1)
+    key = _key(h)
     with _flush_one_at_a_time, _flush:
         before = _flush_done.get(key, 0)
         h.flush_cache()
@@ -79,13 +101,19 @@ def flush_to_disk(h, timeout=30):
 
 def resume_data(h, timeout=10):
     """Bencoded resume data, so a re-added handle trusts what is already on disk instead of re-hashing it."""
-    key = str(h.info_hashes().v1)
+    key = _key(h)
     with _resume_cv:
         _resume.pop(key, None)
         h.save_resume_data()
         if not _resume_cv.wait_for(lambda: key in _resume, timeout):
             return None
         return _resume.pop(key)
+
+
+def hash_requests(session):
+    """How often peers were asked for hashes, as of the last call."""
+    session.post_session_stats()
+    return _hash_requests
 
 
 def _dht_alert(a):

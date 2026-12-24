@@ -22,6 +22,7 @@ from pathlib import Path
 from threading import Event
 
 BLOCK = 16384
+READ = 4 << 20  # bytes per read in parallel hashing
 ZERO = bytes(32)
 MIN_EXP, MAX_EXP, TARGET_PIECES = 18, 26, 2000
 # 57k pieces x (20 B v1 + 32 B v2) is about 3 MB, the site's .torrent upload limit.
@@ -58,6 +59,60 @@ def piece_length(total_size):
 def blocks_per_piece(plen):
     """How many 16 KiB blocks make up one piece."""
     return plen // BLOCK
+
+
+def encoded_size(name, files, trackers):
+    """The hybrid torrent's length, before any file is read.
+
+    Piece hashes are fixed width. A multi-piece file owns one piece-layer entry, keyed by its pieces
+    root. Files with a known SHA-256 get a distinct placeholder root per digest, so same-sized files of
+    different content count separately while identical content shares one entry. An unknown SHA-256
+    reuses a known root of its size, or one size-based root when none is known, so it never adds an
+    entry. The length is exact when every multi-piece file has a known SHA-256, otherwise a lower bound.
+    A job is refused only when this bound is already over the upload limit.
+    files: mappings with "path", "size" and optionally "sha256" (a string, or null/absent), in any order.
+    """
+    ordered = sorted(files, key=lambda f: torrent_order(f["path"].split("/")))
+    total = sum(f["size"] for f in ordered)
+    plen = piece_length(total)
+    padded = len(ordered) > 1
+    tree, listed, layers = {}, [], {}
+    known = {}
+    for item in ordered:
+        size, sha = item["size"], item.get("sha256")
+        if size > plen and isinstance(sha, str) and sha:
+            known.setdefault(size, {}).setdefault(sha, _sized_root(size, sha))
+    pad_index = pieces = 0
+    for item in ordered:
+        size, parts = item["size"], item["path"].split("/")
+        sha = item.get("sha256")
+        if size > plen and not (isinstance(sha, str) and sha) and size in known:
+            root = next(iter(known[size].values()))
+        else:
+            root = _sized_root(size, sha)
+        root, layer = _sized_hashes(size, plen, root)
+        pad_index = _file_entries(listed, tree, layers, parts, size, root, layer, plen, pad_index, padded)
+        if size:
+            pieces += -(-size // plen)  # one v1 hash per piece, including a short last piece
+    data, _, _ = _encode(name, trackers, plen, tree, listed, layers, b"\x00" * (20 * pieces))
+    return len(data)
+
+
+def _sized_root(size, sha):
+    """A 32-byte placeholder pieces root: one per distinct known SHA-256, else one per size."""
+    if isinstance(sha, str) and sha:
+        return hashlib.sha256(f"{size}:{sha}".encode()).digest()
+    return size.to_bytes(32, "big")
+
+
+def _sized_hashes(size, plen, root):
+    """A pieces root and piece layer of the width this file will have. The caller's placeholder root
+    keys the piece layer, so identical content shares one entry. Only the length of the layer is encoded."""
+    if not size:
+        return b"", b""
+    if size <= plen:
+        return root, b""  # a file of one piece or less stores a root and no piece layer
+    return root, b"\x00" * (32 * -(-size // plen))
 
 
 def ceil_blocks(size):
@@ -201,8 +256,8 @@ def _file_v2(size, leaves, piece_roots, per_piece, plen, piece_pad):
 
 
 def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums, keep_blocks, stop):
-    """Hash one file with no shared state, so files can be hashed concurrently: streams its BLOCK reads the
-    way _hash_file() does, into per-file v1 piece hashes, an optional whole-file SHA-256 and an optional
+    """Hash one file with no shared state, so files can be hashed concurrently: reads READ bytes at a time
+    into per-file v1 piece hashes, 16 KiB leaves, an optional whole-file SHA-256 and an optional
     file of block hashes (a TemporaryFile the caller consumes and closes, or this function on error).
 
     BEP 47 padding aligns every file to a piece boundary in a multi-file torrent, so this file's v1 pieces
@@ -210,26 +265,37 @@ def _hash_file_parallel(opener, *, per_piece, plen, piece_pad, padded, keep_sums
     concurrent pads do not each allocate a whole piece of zeros. Returns
     (size, root, layer, v1 piece hashes, whole-file hex or None, block-hash file or None).
     """
-    size, leaves, piece_roots = 0, [], []
+    size, leaves, piece_roots, carry = 0, [], [], b""
     v1 = _V1Pieces(plen)
     whole = hashlib.sha256() if keep_sums else None
     block_file = tempfile.TemporaryFile(prefix="pf-blocks-") if keep_blocks else None  # noqa: SIM115  # closed by caller, or the except below
+
+    def add_leaves(digests):
+        nonlocal leaves
+        if block_file:
+            block_file.write(b"".join(digests))
+        for digest in digests:
+            leaves.append(digest)
+            if len(leaves) == per_piece:
+                piece_roots.append(_merkle(leaves, ZERO))
+                leaves = []
+
     try:
         with opener() as f:
-            while block := f.read(BLOCK):
+            while chunk := f.read(READ):
                 if stop.is_set():
                     raise CancelledError
-                size += len(block)
-                v1.add(block)
+                size += len(chunk)
+                v1.add(chunk)
                 if whole:
-                    whole.update(block)
-                digest = hashlib.sha256(block).digest()
-                leaves.append(digest)
-                if block_file:
-                    block_file.write(digest)
-                if len(leaves) == per_piece:
-                    piece_roots.append(_merkle(leaves, ZERO))
-                    leaves = []
+                    whole.update(chunk)
+                chunk = memoryview(carry + chunk if carry else chunk)  # carry: the last chunk's partial block
+                end = len(chunk) - len(chunk) % BLOCK
+                add_leaves([hashlib.sha256(chunk[i : i + BLOCK]).digest() for i in range(0, end, BLOCK)])
+                carry = bytes(chunk[end:])
+                chunk = None  # drop it before the next read waits for more
+            if carry:
+                add_leaves([hashlib.sha256(carry).digest()])
         if padded and size:
             pad = -size % plen
             while pad:
@@ -260,8 +326,8 @@ def build_from(
 ):
     """Hybrid torrent from sources: (path parts, opener) pairs in torrent order (from_folder sorts them).
 
-    opener() is a context manager whose read(n) returns the next n bytes, or b"" at the end. Every read
-    except the last must return exactly BLOCK bytes: each read is hashed as one v2 leaf. Nothing is kept,
+    opener() is a context manager whose read(n) returns the next n bytes, or b"" at the end. With threads=1,
+    every read but the last must be exactly BLOCK bytes (one v2 leaf); with more, any length. Nothing is kept,
     so a source can be a network stream. Returns (bytes, v1 hex, v2 hex). sums: as for build().
     blocks: a proofs.BlockHashes that keeps every block hash, for the block proofs after submitting.
     done: {path: (size, pieces root, piece layer, v1 piece hashes)} of files hashed by an earlier run, used

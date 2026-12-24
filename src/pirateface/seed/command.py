@@ -11,7 +11,7 @@ import libtorrent as lt
 from pirateface import magnet, ui
 from pirateface._internal.atomic import write_bytes
 from pirateface._internal.regex import COMMIT_ANY, REPO_STRICT, WEIGHT
-from pirateface.client import api, torrent
+from pirateface.client import api, freshness, torrent
 from pirateface.config import API, SEEDS
 from pirateface.index import seeding as index_seeding
 from pirateface.seed import clients, hub, package, upgrade, user
@@ -242,7 +242,9 @@ def _recheck_linked(data, save_dir, v1):
 def seed_listed(repo, src, key, per_file=False, accept_terms=None):
     """Seed the torrent Pirate Face already lists, with whatever files src has."""
     try:
-        data = api.torrent_file(repo, matching_quant(repo, src, accept_terms), accept_terms=accept_terms)
+        quant = matching_quant(repo, src, accept_terms)
+        data = api.torrent_file(repo, quant, accept_terms=accept_terms)
+        entry = api.lookup(repo, quant, accept_terms=accept_terms).entry if data else None  # memoized
     except api.Unreachable as e:
         raise SeedError(f"could not reach {API}") from e
     except api.LicenseRequired as e:
@@ -250,9 +252,10 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
     if not data:
         raise SeedError(f"Pirate Face has no .torrent for {repo} you can use yet (license terms?). See {API}/{repo}")
     try:
-        paths = [p for p, _, _ in torrent.files_in(data)]
+        listed = torrent.files_in(data)
     except torrent.Unsafe as e:
         raise SeedError(f"Pirate Face's .torrent for {repo} lists paths pf won't write: {e}") from e
+    paths = [p for p, _, _ in listed]
     package.check_listing(data, paths)
     mine = weights(src, [str(p.relative_to(src)) for p in Path(src).rglob("*")]) if src else set()
     if mine and not weights(src, paths):
@@ -264,6 +267,7 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
     trackers = api.trackers(key)
     data = package.with_trackers(data, trackers)
     name, v1, v2, single = package.info(data)
+    freshness.warn_if_stale(repo, {p: size for p, size, _ in listed}, v1, entry)
     out = Path(SEEDS, package.seeds_folder(repo, v1))
     save_dir = out / "files"
     have = package.link_existing(src, save_dir if single else save_dir / name, paths) if src else 0
@@ -295,7 +299,7 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
         seed_model(data, save_dir, v1, label=repo)
 
 
-def seed(repo, folder=None, revision=None, per_file=False, threads=1, accept_terms=None):
+def seed(repo, folder=None, revision=None, per_file=False, threads=1, accept_terms=None, key_files=False):
     if not REPO_STRICT.fullmatch(repo):
         raise SeedError("the repo must look like author/model")
     if revision and not COMMIT_ANY.fullmatch(revision):
@@ -317,7 +321,9 @@ def seed(repo, folder=None, revision=None, per_file=False, threads=1, accept_ter
             src = local_copy(repo, revision, download=True)
         else:
             src = Path(folder)
-        submit_new(repo, src, revision or (None if folder else src.name), key, per_file=per_file, threads=threads)
+        # Files from the Hugging Face cache are public already; a folder may hold the user's own keys.
+        options = {"per_file": per_file, "threads": threads, "key_files": key_files or not folder}
+        submit_new(repo, src, revision or (None if folder else src.name), key, **options)
     else:
         src = Path(folder) if folder else local_copy(repo, answer.entry.get("revision"), download=False)
         seed_listed(repo, src, key, per_file, accept_terms)
@@ -432,11 +438,15 @@ def run(args):
                 args.per_file,
                 hashing_threads(args.hashing_threads),
                 args.accept_terms,
+                args.include_key_files,
             )
         else:
             raise SeedError(
-                "give a repo (author/model), --hf-cache, --from-cache, --update-trackers, --update-per-file, "
-                "--upgrade or --dual-seed"
+                "pf seed needs a disk budget or a model\n"
+                "  pf seed --budget 100G   pledge disk space: download and seed the files that need it most\n"
+                "  pf seed --build         no disk to spare: only build missing torrents (needs your Pirate Face key)\n"
+                "  pf seed author/model    seed one model\n"
+                "Other modes: pf seed --help"
             )
     except user.RateLimited as e:
         print(f"error: {e}", file=sys.stderr)
