@@ -1,0 +1,30 @@
+# qBittorrent headless, for pf work and pf seed to add torrents to.
+#
+# User unit, no root needed. Install:
+#   cp systemd/qbittorrent.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now qbittorrent
+#   loginctl enable-linger "$USER"   # survive logout and reboot
+#
+# Uses the default profile (~/.config/qBittorrent/qBittorrent.conf), where the
+# Web UI port and password live. --webui-port is passed explicitly so a reset
+# config still lands on the port pf's QBT_URL points at.
+#
+# Logs: journalctl --user -u qbittorrent -f
+# See docs/systemd.md.
+
+[Unit]
+Description=qBittorrent (headless, for Pirate Face seeding)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=QT_QPA_PLATFORM=offscreen
+ExecStart=/usr/bin/qbittorrent --no-splash --webui-port=63690
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

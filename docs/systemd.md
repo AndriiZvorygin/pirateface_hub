@@ -13,14 +13,20 @@ install`. If yours is elsewhere, change `ExecStart` in the unit.
 
 ```sh
 mkdir -p ~/.config/systemd/user
+cp systemd/qbittorrent.service ~/.config/systemd/user/
 cp systemd/pirateface-smart-seed.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now pirateface-smart-seed
+systemctl --user enable --now qbittorrent pirateface-smart-seed
 ```
 
 Repeat with `pirateface-work.service` if you also want a build worker.
 The work unit passes `-y`: it runs without a terminal, and `pf work` prompts
 before taking its first job. That is the explicit OK the flag requires.
+The work unit starts after `qbittorrent.service`, so its torrents have a
+client to add to. The qBittorrent unit runs the default profile headless
+(`QT_QPA_PLATFORM=offscreen`, Web UI on port 63690); `pf` reaches it through
+`QBT_URL` / `QBT_USER` / `QBT_PASS` in `pf.env`. Skip it if you use the
+internal client only.
 
 To keep the service running across reboots even when nobody is logged in:
 
