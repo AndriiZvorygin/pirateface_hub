@@ -20,7 +20,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/pf work
+ExecStart=%h/.local/bin/pf work -y
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=120

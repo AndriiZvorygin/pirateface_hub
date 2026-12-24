@@ -19,6 +19,8 @@ systemctl --user enable --now pirateface-smart-seed
 ```
 
 Repeat with `pirateface-work.service` if you also want a build worker.
+The work unit passes `-y`: it runs without a terminal, and `pf work` prompts
+before taking its first job. That is the explicit OK the flag requires.
 
 To keep the service running across reboots even when nobody is logged in:
 
@@ -50,9 +52,10 @@ and seeds them while it runs.
 
 Both units read an optional environment file,
 `~/.config/pirateface/pf.env`, in `EnvironmentFile=` format (one
-`NAME=value` per line). Use it for `PF_API`, `HF_TOKEN`, `PF_CACHE`, or
-`PIRATEFACE_SEEDS`. The file is optional: a missing one does not stop the
-service.
+`NAME=value` per line). Use it for `PF_API`, `HF_TOKEN`, `PF_CACHE`,
+`PIRATEFACE_SEEDS`, or `QBT_URL` / `QBT_USER` / `QBT_PASS` when the work
+unit should add its torrents to qBittorrent. The file is optional: a missing
+one does not stop the service.
 
 State stays where pf puts it by default: `~/.cache/pirateface` and
 `~/pirateface-seeds`. The units set no directories of their own.
