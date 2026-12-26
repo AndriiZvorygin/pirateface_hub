@@ -1,6 +1,7 @@
 """Model folder -> links in the seed folder; a .torrent's info, trackers and magnet."""
 
 import contextlib
+import hashlib
 import os
 import urllib.parse
 from pathlib import Path
@@ -182,6 +183,26 @@ def stage(src, dest):
         for rel in included:
             link(Path(src, rel).absolute(), dest / rel)
     return included, sorted(skipped)
+
+
+def differences(src, files, staged=False):
+    """Why the folder src does not hold these files of a commit (as hub.revisions() lists them), or []. The contents
+    of LFS files are left to the check after hashing. Raises LinkError for a file outside the model folder.
+    staged: src is where the files of the model folder are linked, so its links do lead outside it."""
+    problems, root = [], Path(src).resolve()
+    for f in files:
+        local = Path(src, f["path"])
+        if not local.is_file():
+            problems.append(f"{f['path']} is missing")
+            continue
+        if not staged and not _allowed_link(local.resolve(), root):
+            raise LinkError(f"{local} links outside the model folder: {local.resolve()}")
+        size = local.stat().st_size
+        if f["size"] not in (size, None):
+            problems.append(f"{f['path']} is {size} bytes, not {f['size']}")
+        elif f["blobId"] and hashlib.sha1(b"blob %d\0" % size + local.read_bytes()).hexdigest() != f["blobId"]:
+            problems.append(f"{f['path']} has other contents")
+    return problems
 
 
 def link_existing(src, dest, paths):

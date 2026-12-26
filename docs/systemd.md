@@ -7,26 +7,21 @@ crash. No root is needed, which fits a `uv tool install pirateface`.
 
 The units are in [`systemd/`](../systemd/): one for Smart Seeding, one for
 work. They assume `pf` is at `~/.local/bin/pf`, the default for `uv tool
-install`. If yours is elsewhere, change `ExecStart` in the unit.
+install pirateface`. If yours is elsewhere, change `ExecStart` in the unit.
 
 ## Install
 
 ```sh
+uv tool install pirateface
 mkdir -p ~/.config/systemd/user
-cp systemd/qbittorrent.service ~/.config/systemd/user/
 cp systemd/pirateface-smart-seed.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now qbittorrent pirateface-smart-seed
+systemctl --user enable --now pirateface-smart-seed
 ```
 
 Repeat with `pirateface-work.service` if you also want a build worker.
 The work unit passes `-y`: it runs without a terminal, and `pf work` prompts
 before taking its first job. That is the explicit OK the flag requires.
-The work unit starts after `qbittorrent.service`, so its torrents have a
-client to add to. The qBittorrent unit runs the default profile headless
-(`QT_QPA_PLATFORM=offscreen`, Web UI on port 63690); `pf` reaches it through
-`QBT_URL` / `QBT_USER` / `QBT_PASS` in `pf.env`. Skip it if you use the
-internal client only.
 
 To keep the service running across reboots even when nobody is logged in:
 
@@ -58,10 +53,11 @@ and seeds them while it runs.
 
 Both units read an optional environment file,
 `~/.config/pirateface/pf.env`, in `EnvironmentFile=` format (one
-`NAME=value` per line). Use it for `PF_API`, `HF_TOKEN`, `PF_CACHE`,
-`PIRATEFACE_SEEDS`, or `QBT_URL` / `QBT_USER` / `QBT_PASS` when the work
-unit should add its torrents to qBittorrent. The file is optional: a missing
-one does not stop the service.
+`NAME=value` per line). Use it for `PIRATEFACE_KEY`, `PF_API`, `HF_TOKEN`,
+`PF_CACHE`, or `PIRATEFACE_SEEDS`. With a `--client qbittorrent` drop-in for
+Smart Seeding, also set `QBT_URL` / `QBT_USER` / `QBT_PASS`. The file is
+optional: a missing one does not stop the service, but `pf work` needs an
+account key and cannot answer a prompt without a terminal.
 
 State stays where pf puts it by default: `~/.cache/pirateface` and
 `~/pirateface-seeds`. The units set no directories of their own.
@@ -81,5 +77,13 @@ before systemd escalates to SIGKILL.
 
 With `--client qbittorrent`, pf only follows the plan; the torrents keep
 seeding in qBittorrent after pf stops, so the unit still works the same.
+
+Check the unit files with `systemd-analyze --user verify` before starting
+them:
+
+```sh
+systemd-analyze --user verify ~/.config/systemd/user/pirateface-smart-seed.service \
+  ~/.config/systemd/user/pirateface-work.service
+```
 
 Prefer containers? `docker/Dockerfile` runs the same commands.

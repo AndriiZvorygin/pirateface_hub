@@ -14,7 +14,6 @@ UNITS = {
     "pirateface-smart-seed.service": "smart-seed",
     "pirateface-work.service": "work",
 }
-QBT_UNIT = "qbittorrent.service"
 
 
 def _parse(name):
@@ -50,22 +49,6 @@ class SystemdUnits(unittest.TestCase):
             with self.subTest(unit=name):
                 parser = _parse(name)
                 self.assertEqual(parser["Service"]["EnvironmentFile"], "-%h/.config/pirateface/pf.env")
-
-    def test_work_unit_starts_after_qbittorrent(self):
-        parser = _parse("pirateface-work.service")
-        self.assertIn("qbittorrent.service", parser["Unit"]["After"])
-        self.assertIn("qbittorrent.service", parser["Unit"]["Wants"])
-
-    def test_qbittorrent_unit_runs_headless(self):
-        parser = _parse(QBT_UNIT)
-        self.assertIn("Unit", parser)
-        self.assertIn("Service", parser)
-        self.assertIn("Install", parser)
-        self.assertEqual(parser["Service"]["Type"], "simple")
-        self.assertEqual(parser["Service"]["Restart"], "on-failure")
-        self.assertEqual(parser["Install"]["WantedBy"], "default.target")
-        self.assertIn("qbittorrent", parser["Service"]["ExecStart"])
-        self.assertEqual(parser["Service"]["Environment"], "QT_QPA_PLATFORM=offscreen")
 
 
 if __name__ == "__main__":
